@@ -746,5 +746,88 @@ class TestEvidence(RepoCase):
         self.assertEqual(cp.returncode, 1); self.assertIn("does not exist", cp.stderr + cp.stdout)
 
 
+PRE_TOOL_GUARDS = ["gate-guard", "budget-guard", "git-guard", "path-guard"]
+STOP_HOOKS = ["artifact-guard", "test-guard", "task-guard", "cost-meter"]
+
+
+def run_wrapper(name, payload, cwd, extra_env=None):
+    env = {**os.environ, "CLAUDE_PROJECT_DIR": str(cwd), "CLAUDE_PLUGIN_ROOT": str(ENGINE), **(extra_env or {})}
+    return subprocess.run([sys.executable, str(ENGINE / "hooks" / f"{name}.py")], input=json.dumps(payload),
+                          capture_output=True, text=True, cwd=cwd, env=env)
+
+
+class TestWrappersFailSafe(RepoCase):
+    """A PreToolUse guard that cannot evaluate denies; a Stop or TaskCompleted hook lets the agent go but says why."""
+
+    def broken_engine_env(self):
+        # A yaml module that raises on import: the engine cannot load, as with a broken or half-installed PyYAML.
+        shim = self.tmp / "broken-yaml"
+        shim.mkdir()
+        (shim / "yaml.py").write_text("raise RuntimeError('simulated broken PyYAML')\n")
+        return {"PYTHONPATH": str(shim)}
+
+    def test_pre_tool_guards_deny_when_the_engine_cannot_load(self):
+        env = self.broken_engine_env()
+        for name in PRE_TOOL_GUARDS:
+            cp = run_wrapper(name, {"tool_name": "Bash", "tool_input": {"command": "ls"}}, self.root, env)
+            self.assertEqual(cp.returncode, 0, name)
+            out = json.loads(cp.stdout)["hookSpecificOutput"]
+            self.assertEqual(out["permissionDecision"], "deny", name)
+            self.assertIn("simulated broken PyYAML", out["permissionDecisionReason"], name)
+
+    def test_stop_hooks_fail_open_and_say_why_when_the_engine_cannot_load(self):
+        env = self.broken_engine_env()
+        for name in STOP_HOOKS:
+            cp = run_wrapper(name, {"hook_event_name": "SubagentStop", "agent_type": "concordia:implementer"}, self.root, env)
+            self.assertEqual(cp.returncode, 1, name)  # non-blocking error: shown, never a silent pass
+            self.assertIn("could not evaluate", cp.stderr, name)
+            self.assertEqual(cp.stdout.strip(), "", name)
+
+    def test_unexpected_error_inside_a_guard_denies(self):
+        # tool_input of the wrong shape makes the guard itself raise (not a UserError).
+        cp = run_wrapper("git-guard", {"tool_name": "Bash", "tool_input": ["git", "push"]}, self.root)
+        self.assertEqual(cp.returncode, 0)
+        out = json.loads(cp.stdout)["hookSpecificOutput"]
+        self.assertEqual(out["permissionDecision"], "deny")
+        self.assertIn("could not evaluate", out["permissionDecisionReason"])
+
+
+class TestOutsideConcordia(unittest.TestCase):
+    """Installed at user scope, the hooks run in every session: outside a Concordia repo they must stay silent."""
+
+    def test_every_hook_allows_outside_a_concordia_repo(self):
+        for with_git in (True, False):
+            tmp = Path(tempfile.mkdtemp(prefix="concordia-plain-"))
+            try:
+                if with_git:
+                    run(["git", "init", "-q"], tmp)
+                cases = [("git-guard", {"tool_name": "Bash", "tool_input": {"command": "ls -la"}}),
+                         ("path-guard", {"tool_name": "Edit", "tool_input": {"file_path": str(tmp / "a.txt")}}),
+                         ("path-guard", {"tool_name": "Read", "tool_input": {"file_path": str(tmp / "a.txt")}}),
+                         ("gate-guard", {"tool_name": "Agent", "tool_input": {"subagent_type": "general-purpose"}}),
+                         ("budget-guard", {"tool_name": "Agent", "tool_input": {"subagent_type": "general-purpose"}}),
+                         ("cost-meter", {"hook_event_name": "Stop", "session_id": "s", "transcript_path": str(tmp / "none.jsonl")}),
+                         ("artifact-guard", {"hook_event_name": "SubagentStop", "agent_type": "concordia:analyst"}),
+                         ("test-guard", {"hook_event_name": "SubagentStop", "agent_type": "concordia:implementer"}),
+                         ("task-guard", {"hook_event_name": "TaskCompleted"})]
+                for name, payload in cases:
+                    cp = run_wrapper(name, {**payload, "cwd": str(tmp)}, tmp)
+                    self.assertEqual((cp.returncode, cp.stdout.strip()), (0, ""), f"{name} (git={with_git}): {cp.stderr}")
+            finally:
+                shutil.rmtree(tmp, ignore_errors=True)
+
+
+class TestEngineHygiene(unittest.TestCase):
+    def test_no_os_junk_files_in_the_engine(self):
+        junk = {".DS_Store", "Thumbs.db", "desktop.ini"}
+        found = [str(p.relative_to(ENGINE)) for p in ENGINE.rglob("*") if p.name in junk and ".git" not in p.parts]
+        self.assertEqual(found, [])
+
+    def test_repo_template_names_a_real_owner(self):
+        for rel in (".github/CODEOWNERS", "docs/concordia/baseline/approvers"):
+            text = (ENGINE / "repo-template" / rel).read_text()
+            self.assertNotIn("OWNER", text, rel)
+
+
 if __name__ == "__main__":
     unittest.main()
