@@ -459,11 +459,11 @@ Three tiers, each with its own owner and a promotion path into the tier above. T
 
 **Rules the adapter enforces**
 
-1. **Cold roles stay cold.** `AGENT_MEMORY_SKIP_AGENTS` includes `concordia:verifier`, `concordia:code-reviewer`, `concordia:security-reviewer` and `concordia:design-reviewer`, so they receive no briefing. Their final reports would still be worth storing; splitting the skip list into *briefing-skip* and *store-skip* is a small change on the server's side worth making. Lead, analyst, architect, security-architect, planner, test-engineer, implementer, scaffolder, release-manager and retro-analyst receive briefings.
+1. **Cold roles stay cold.** `AGENT_MEMORY_BRIEFING_SKIP` names `concordia:verifier`, `concordia:code-reviewer`, `concordia:security-reviewer` and `concordia:design-reviewer`, so they receive no briefing; their final reports are still stored for the retro (server 0.2.0 split the skip list). Lead, analyst, architect, security-architect, planner, test-engineer, implementer, scaffolder, release-manager and retro-analyst receive briefings.
 2. **Ledger wins.** The lead's `SessionStart` briefing is context; the stage comes from `state.json` derived from the ledger. A briefing that disagrees with the ledger becomes an open question in the next packet, never an action.
 3. **Memories never feed evidence.** Packet numbers come from `bin/concordia`. Memories may inform *Risks* and *Open questions* only, and are quoted as the server renders them: data blocks with their notice that they are not instructions.
 4. **Decisions flow upward.** A `decision` memory with no matching ADR becomes a baseline proposal at the item's learn stage; a global `preference` becomes a proposal for `conventions.md` at the next retro. Two sources of truth are not allowed to persist.
-5. **Checkpoints follow stages.** The lead calls `checkpoint` named `<ID>:<stage>:exit` at every `stage.exited`. Verification failures and review findings are stored as `feedback` tagged with the AC or F id; the implementer's rerun receives the open feedback in its briefing and the verifier's pass resolves it. `rollback` is used only when a gate `reject` restarts a stage or the budget gate cuts scope; ordinary loops fix forward and never revert code.
+5. **Checkpoints follow stages.** The lead calls `checkpoint` named `<ID>:<stage>:exit`, with `item=<ID>`, at every `stage.exited`. Verification failures and review findings are stored as `feedback` with `item=<ID>` and tagged with the AC or F id; the implementer's rerun receives the open feedback in its briefing and the verifier's pass resolves it (`resolve(tags=[<AC>], item=<ID>)`). `rollback` is used only when a gate `reject` restarts a stage or the budget gate cuts scope; ordinary loops fix forward and never revert code.
 6. **Project keys are set before the first memory.** `/concordia:init` creates the GitHub remote first, because the server keys memories by the normalized remote and a later change orphans earlier ones. Monorepo packages get a committed `.agent-memory` file per `packages:` entry in `capabilities.yaml`.
 7. **Hygiene is shared.** The server renders memories as data and rejects or redacts secret-looking content; the engine's path-guard keeps `.env*` and secret paths out of every agent's reach. Neither relies on the other.
 
@@ -471,19 +471,28 @@ Three tiers, each with its own owner and a promotion path into the tier above. T
 
 ### Requested changes to the `agent-memory` server
 
-The server is safe to connect on day one for the lead, architect and retro-analyst, and for checkpoints at stage exits. The feedback loop (rule 5) waits for change 1. Everything else in the Memory section needs no server change.
+Changes 1–6 landed in `agent-memory` 0.2.0, with the tests listed below; change 7 is still open, so the adapter stays local-only. The feedback loop (rule 5) is unblocked. Everything else in the Memory section needs no server change.
 
-| # | Change | Why the engine needs it | What it unblocks | Size |
+| # | Change | Why the engine needs it | What it unblocks | Size · status |
 | --- | --- | --- | --- | --- |
-| 1 | **Item-scoped briefings.** Hooks derive an `item` tag from the current branch (`feat/FEAT-12`) or `docs/concordia/.current`, store it on every memory, and build the `SubagentStart` briefing from this item's open feedback and last checkpoint plus project-wide decisions and preferences | Several items run per repo at once; a project-keyed briefing would show one item's feedback to another item's implementer | Rule 5: verify and review feedback carried into the implementer's rerun | Small to medium |
-| 2 | **Supersede the handoff on repeated `SubagentStop` for one `agent_id`.** Keep the latest report active, mark earlier ones `superseded` | The engine's `test-guard` returns exit 2 to keep an implementer working on red tests, so one agent can stop several times; each stop would otherwise be stored as a final report | Trustworthy handoff records; rule 2 | Small (policy; the event model already has `superseded`) |
-| 3 | **Split `AGENT_MEMORY_SKIP_AGENTS` into briefing-skip and store-skip** | Reviewers and the verifier must start cold, but their reports are the retro's best input (recurring findings by module) | Retro quality; reviewer reports in episodic memory | Small |
-| 4 | Per-role briefing budget in tokens | Builder briefings must stay short or they erode the context the code needs | Rule-of-thumb quality; no rule depends on it | Small |
-| 5 | Bulk `resolve` by tag or id | The lead closes every `feedback` tagged `AC-3` when the verifier passes it, in one call | Convenience; the workaround is one call per memory | Small |
-| 6 | `checkpoint` by name and `recall` of a named checkpoint | The engine names checkpoints `<ID>:<stage>:exit` and needs to find them without ids | Convenience | Small |
-| 7 | Reachability from CI: the HTTP daemon behind TLS, or the Postgres/pgvector store the README anticipates | Headless runs on GitHub cannot reach a laptop's SQLite file | Memory in headless runs; this version is local-only and the adapter degrades to no memory in CI | Medium to large; later |
+| 1 | **Item-scoped briefings.** Hooks derive an `item` tag from the current branch (`feat/FEAT-12`) or `docs/concordia/.current`, store it on every memory, and build the `SubagentStart` briefing from this item's open feedback and last checkpoint plus project-wide decisions and preferences | Several items run per repo at once; a project-keyed briefing would show one item's feedback to another item's implementer | Rule 5: verify and review feedback carried into the implementer's rerun | Small to medium · done (0.2.0) |
+| 2 | **Supersede the handoff on repeated `SubagentStop` for one `agent_id`.** Keep the latest report active, mark earlier ones `superseded` | The engine's `test-guard` returns exit 2 to keep an implementer working on red tests, so one agent can stop several times; each stop would otherwise be stored as a final report | Trustworthy handoff records; rule 2 | Small · done (0.2.0) |
+| 3 | **Split `AGENT_MEMORY_SKIP_AGENTS` into briefing-skip and store-skip** | Reviewers and the verifier must start cold, but their reports are the retro's best input (recurring findings by module) | Retro quality; reviewer reports in episodic memory | Small · done (0.2.0) |
+| 4 | Per-role briefing budget in tokens | Builder briefings must stay short or they erode the context the code needs | Rule-of-thumb quality; no rule depends on it | Small · done (0.2.0) |
+| 5 | Bulk `resolve` by tag or id | The lead closes every `feedback` tagged `AC-3` when the verifier passes it, in one call | Convenience; the workaround is one call per memory | Small · done (0.2.0) |
+| 6 | `checkpoint` by name and `recall` of a named checkpoint | The engine names checkpoints `<ID>:<stage>:exit` and needs to find them without ids | Convenience | Small · done (0.2.0) |
+| 7 | Reachability from CI: the HTTP daemon behind TLS, or the Postgres/pgvector store the README anticipates | Headless runs on GitHub cannot reach a laptop's SQLite file | Memory in headless runs; this version is local-only and the adapter degrades to no memory in CI | Medium to large · open |
 
-Each change should land with a test in the server's own suite: a two-item fixture where item B's briefing contains none of item A's feedback (1); three stops for one `agent_id` leaving exactly one active handoff (2); a briefing-skipped agent whose report is nonetheless stored (3). The scaffolding session builds the adapter in that order and treats change 1 as the gate for enabling rule 5.
+Each change landed with a test in the server's own suite (`tests/test_items.py`): a two-item fixture where item B's briefing contains none of item A's feedback (1); three stops for one `agent_id` leaving exactly one active report (2); a briefing-skipped agent whose report is nonetheless stored (3); plus per-role budgets, bulk resolve and checkpoints by label (4–6). The scaffolding session builds the adapter in that order; change 1 was the gate for enabling rule 5.
+
+**How 0.2.0 differs from the requests above** (recorded here because the server's shape is what the adapter calls):
+
+- `item` is a field on memories and checkpoints, not a tag: checkpoints carry no tags, and a field keeps item ids out of the AC and F tags. Items match case-insensitively. Memories with no item are project-wide and appear in every item's briefing. Hooks set the item; MCP tools take it explicitly, because an HTTP server cannot see the agent's branch, and the briefing names the detected item so the lead passes it on.
+- Detection: the first `[A-Z][A-Z0-9]*-[0-9]+` match in the branch name (`feat/FEAT-12/track-2` gives `FEAT-12`), else the first line of `docs/concordia/.current`. Both are configurable on the server side (`AGENT_MEMORY_ITEM_PATTERN`, `AGENT_MEMORY_ITEM_FILE`).
+- Repeated stops are stored as `report` memories keyed `report:<agent_id>`, so the existing key versioning supersedes earlier ones.
+- A rollback to a checkpoint that has an item reverts only that item's memories; a project-wide checkpoint still reverts the whole project. Without this, rejecting one item's gate would undo a parallel item's memories.
+- Bulk `resolve` writes one `progress` memory per closed finding, in one transaction, so undoing one resolution reopens exactly its finding.
+- Budgets are set with `AGENT_MEMORY_BRIEFING_TOKENS` (`concordia:implementer=600,*=2000`), at 4 characters per token, capped at the hook maximum.
 
 ## Walkthroughs
 
