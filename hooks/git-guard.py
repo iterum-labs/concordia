@@ -1,15 +1,20 @@
 #!/usr/bin/env python3
 """Claude Code hook: git-guard. Reads the hook JSON on stdin and delegates to the engine (see bin/concordia_engine.py)."""
-import os, sys
+import json, os, sys
+
+NAME = "git-guard"
+PRE_TOOL_USE = True  # PreToolUse guards fail closed; Stop and TaskCompleted hooks fail open, loudly
+
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "bin"))
-from concordia_engine import Repo, UserError, run_hook  # noqa: E402
 try:
-    sys.exit(run_hook(Repo(), "git-guard"))
-except UserError as e:
-    # A guard that cannot evaluate must fail closed for PreToolUse (deny) and open for Stop hooks (allow).
-    if "git-guard".endswith("guard") and "git-guard" in ("gate-guard", "budget-guard", "git-guard", "path-guard"):
-        import json
-        print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": f"concordia: {e}"}}))
-    else:
-        sys.stderr.write(f"concordia: {e}\n")
-    sys.exit(0)
+    from concordia_engine import Repo, run_hook  # inside the try: a missing PyYAML or a broken engine is a failure too
+    code = run_hook(Repo(), NAME)
+except BaseException as e:  # noqa: BLE001 - any failure to evaluate, expected or not
+    reason = f"concordia {NAME} could not evaluate: {type(e).__name__}: {e}"
+    if PRE_TOOL_USE:
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                                "permissionDecisionReason": reason}}))
+        sys.exit(0)
+    sys.stderr.write(reason + "\n")
+    sys.exit(1)
+sys.exit(code)
