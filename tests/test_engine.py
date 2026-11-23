@@ -194,6 +194,9 @@ class RepoCase(unittest.TestCase):
         os.environ["CLAUDE_PLUGIN_ROOT"] = str(ENGINE)
         os.environ["CLAUDE_PROJECT_DIR"] = str(self.root)
         os.environ.pop("CONCORDIA_CI", None)
+        os.environ["CONCORDIA_MEMORY_SERVER"] = "0"          # never the developer's own memory server
+        for k in ("CONCORDIA_MEMORY_CMD", "FAKE_MEMORY_LOG", "FAKE_MEMORY_VERSION", "FAKE_MEMORY_FAIL"):
+            os.environ.pop(k, None)
         self.engine = ce.Engine(ENGINE)
         self.repo = ce.Repo(self.root, self.engine)
         ce.cmd_init(self.repo)
@@ -754,6 +757,199 @@ def run_wrapper(name, payload, cwd, extra_env=None):
     env = {**os.environ, "CLAUDE_PROJECT_DIR": str(cwd), "CLAUDE_PLUGIN_ROOT": str(ENGINE), **(extra_env or {})}
     return subprocess.run([sys.executable, str(ENGINE / "hooks" / f"{name}.py")], input=json.dumps(payload),
                           capture_output=True, text=True, cwd=cwd, env=env)
+
+
+class TestMemoryAdapter(RepoCase):
+    """The optional agent-memory adapter: checkpoints at stage boundaries, feedback from verify and review, rollback on a
+    rejected gate's re-run; never a ledger event, never a failed command."""
+
+    FAKE = Path(__file__).resolve().parent / "fake_agent_memory.py"
+
+    def memory_on(self, version="0.3.0"):
+        os.environ["CONCORDIA_MEMORY_SERVER"] = "1"
+        os.environ["CONCORDIA_MEMORY_CMD"] = f"{sys.executable} {self.FAKE}"
+        os.environ["FAKE_MEMORY_LOG"] = str(self.tmp / "memory-ops.jsonl")
+        os.environ["FAKE_MEMORY_VERSION"] = version
+        r = ce.doctor(self.repo, quick=True)
+        self.assertTrue(r["memory_server"], [c for c in r["checks"] if "emory" in c["check"]])
+
+    def logged(self):
+        p = self.tmp / "memory-ops.jsonl"
+        return [json.loads(line) for line in p.read_text().splitlines()] if p.exists() else []
+
+    def ops(self, ev):
+        return ce.memory_ops(self.repo, "FEAT-1", ev)
+
+    def enter(self, stage):
+        return ce.ledger_append(self.repo, "FEAT-1", "stage.entered", {"stage": stage})
+
+    def test_ops_for_stage_boundaries_verify_and_review(self):
+        from _evidence_fixtures import REVIEW, VERIFY
+        item = self.start_feature()
+        ev = self.enter("frame")
+        self.assertEqual(self.ops(ev), [{"op": "checkpoint", "agent": "concordia", "item": item, "label": "FEAT-1:frame:enter"}])
+        self.write(item, "50-verify.md", VERIFY)
+        ops = self.ops({"event": "stage.exited", "seq": 99, "data": {"stage": "verify"}})
+        self.assertEqual([o["op"] for o in ops], ["resolve", "remember", "checkpoint"])
+        self.assertEqual(ops[0]["tags"], ["ac-1"])
+        fb = ops[1]
+        self.assertEqual((fb["kind"], fb["key"], fb["tags"], fb["item"]), ("feedback", "FEAT-1:verify:AC-2", ["ac-2", "verify"], item))
+        self.assertIn("500 stack trace", fb["content"])
+        self.assertEqual(ops[2]["label"], "FEAT-1:verify:exit")
+        self.write(item, "60-review.md", REVIEW)
+        ops = self.ops({"event": "stage.exited", "seq": 99, "data": {"stage": "review"}})
+        by = {(o["op"], (o.get("key") or o["tags"][0])) for o in ops if o["op"] != "checkpoint"}
+        self.assertEqual(by, {("remember", "FEAT-1:review:F-1"), ("resolve", "f-2"), ("remember", "FEAT-1:review:F-3")})
+        self.assertEqual(self.ops({"event": "stage.exited", "seq": 99, "data": {"stage": "plan"}}),
+                         [{"op": "checkpoint", "agent": "concordia", "item": item, "label": "FEAT-1:plan:exit"}])
+        self.assertEqual(self.ops({"event": "gate.requested", "seq": 99, "data": {"gate": "frame"}}), [])
+
+    def test_rollback_only_when_a_gate_rejection_or_budget_cut_reruns_a_stage(self):
+        item = self.start_feature()
+        self.real_caps()
+        self.enter("frame")
+        self.write(item, "10-frame.md", FRAME.format(flagged="no"))
+        ce.ledger_append(self.repo, item, "stage.exited", {"stage": "frame"})
+        ce.gate_request(self.repo, item, "frame", self.packet(item, "frame"))
+        ce.gate_decide(self.repo, item, "frame", "reject", "scope too wide", "terminal", "s")
+        ce.ledger_append(self.repo, item, "loop.started", {"key": "gate_reject", "to": "frame"})
+        rerun = self.enter("frame")
+        self.assertEqual([o["op"] for o in self.ops(rerun)], ["rollback", "checkpoint"])
+        self.assertEqual(self.ops(rerun)[0]["to_checkpoint"], "FEAT-1:frame:enter")
+        # an ordinary verify→build loop fixes forward
+        for stage in ("build", "verify"):
+            self.enter(stage); ce.ledger_append(self.repo, item, "stage.exited", {"stage": stage})
+        ce.ledger_append(self.repo, item, "loop.started", {"key": "verify_to_build", "to": "build"})
+        self.assertEqual([o["op"] for o in self.ops(self.enter("build"))], ["checkpoint"])
+        # the budget gate sending the item back to frame is a cut in scope
+        cfg = self.engine.config["memory"]
+        cfg["rollback_only_on"] = ["gate_reject"]
+        ev = {"event": "stage.entered", "seq": 10**6, "data": {"stage": "frame"}}
+        ce.ledger_append(self.repo, item, "gate.requested", {"gate": "budget", "packet_hash": "h"})
+        ce.ledger_append(self.repo, item, "gate.decided", {"gate": "budget", "decision": "approve-with-changes", "note": "cut",
+                                                           "packet_hash": "h"}, privileged=True)
+        self.assertEqual([o["op"] for o in self.ops(ev)], ["checkpoint"])   # only a budget decision since the last frame entry
+        cfg["rollback_only_on"] = ["budget_cut_scope"]
+        self.assertEqual([o["op"] for o in self.ops(ev)], ["rollback", "checkpoint"])
+        cfg["rollback_only_on"] = []
+        self.assertEqual([o["op"] for o in self.ops(ev)], ["checkpoint"])
+
+    def test_sync_runs_only_when_enabled_and_never_adds_ledger_events(self):
+        from _evidence_fixtures import VERIFY
+        item = self.start_feature()
+        self.enter("frame")                                        # server absent: nothing called
+        self.assertEqual(self.logged(), [])
+        self.memory_on()
+        self.enter("design")
+        self.write(item, "50-verify.md", VERIFY)
+        ce.ledger_append(self.repo, item, "stage.exited", {"stage": "verify"})
+        log = self.logged()
+        self.assertEqual([[o["op"] for o in x["ops"]] for x in log], [["checkpoint"], ["resolve", "remember", "checkpoint"]])
+        self.assertEqual(log[0]["cwd"], str(self.root))
+        events = [e["event"] for e in ce.ledger_read(self.repo, item)]
+        self.assertEqual(events, ["item.created", "stage.entered", "stage.entered", "stage.exited"])   # nothing of its own
+        os.environ["CONCORDIA_CI"] = "1"                         # CI never has the server
+        self.enter("plan")
+        os.environ.pop("CONCORDIA_CI")
+        self.assertEqual(len(self.logged()), 2)
+        os.environ["FAKE_MEMORY_FAIL"] = "1"                     # a broken server degrades loudly, never blocks
+        import contextlib
+        import io
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            ev = self.enter("build")
+        self.assertEqual(ev["event"], "stage.entered")
+        self.assertIn("memory adapter: checkpoint: boom", err.getvalue())
+
+    def test_doctor_detects_and_gates_the_adapter(self):
+        def check(r, name):
+            return next(c for c in r["checks"] if c["check"].startswith(name))
+        r = ce.doctor(self.repo, quick=True)
+        self.assertFalse(r["memory_server"])
+        self.assertEqual(check(r, "Memory server")["result"], "yellow")
+        self.assertFalse(any(c["check"].startswith("Memory settings") for c in r["checks"]))
+        self.memory_on()
+        r = ce.doctor(self.repo, quick=True)
+        self.assertEqual((check(r, "Memory server")["result"], check(r, "Memory settings")["result"]), ("green", "green"))
+        os.environ["FAKE_MEMORY_VERSION"] = "0.2.0"
+        r = ce.doctor(self.repo, quick=True)
+        self.assertFalse(r["memory_server"])
+        self.assertIn("needs 0.3.0", check(r, "Memory server")["detail"])
+        os.environ["FAKE_MEMORY_VERSION"] = "0.3.0"
+        caps = self.repo.capabilities
+        caps["packages"] = [{"name": "api", "root": "packages/api"}]
+        import yaml
+        (self.repo.baseline / "capabilities.yaml").write_text(yaml.safe_dump(caps, sort_keys=False))
+        r = ce.doctor(self.repo, quick=True)
+        self.assertFalse(r["memory_server"])
+        self.assertIn("packages/api", check(r, "Memory server")["detail"])
+        (self.root / "packages" / "api").mkdir(parents=True)
+        (self.root / "packages" / "api" / ".agent-memory").write_text("api\n")
+        self.assertTrue(ce.doctor(self.repo, quick=True)["memory_server"])
+        # judging roles must stay cold whenever the server is configured: missing settings turn doctor red
+        settings = json.loads((self.root / ".claude" / "settings.json").read_text())
+        settings["env"]["AGENT_MEMORY_BRIEFING_SKIP"] = "concordia:verifier"
+        (self.root / ".claude" / "settings.json").write_text(json.dumps(settings))
+        r = ce.doctor(self.repo, quick=True)
+        self.assertEqual(check(r, "Memory settings")["result"], "red")
+        self.assertIn("concordia:code-reviewer", check(r, "Memory settings")["detail"])
+        ce.cmd_init(self.repo)                                   # init merges the missing roles back
+        self.assertEqual(check(ce.doctor(self.repo, quick=True), "Memory settings")["result"], "green")
+
+    def test_init_writes_memory_settings_and_keeps_the_repos_own(self):
+        s = json.loads((self.root / ".claude" / "settings.json").read_text())
+        skip = s["env"]["AGENT_MEMORY_BRIEFING_SKIP"].split(",")
+        self.assertEqual(set(skip), {f"concordia:{r}" for r in ce.JUDGING_ROLES})
+        self.assertIn("concordia:implementer=600", s["env"]["AGENT_MEMORY_BRIEFING_TOKENS"])
+        self.assertIn("mcp__memory__rollback", s["permissions"]["deny"])
+        s["env"] = {"AGENT_MEMORY_BRIEFING_SKIP": "my-reviewer", "AGENT_MEMORY_BRIEFING_TOKENS": "*=500"}
+        (self.root / ".claude" / "settings.json").write_text(json.dumps(s))
+        ce.cmd_init(self.repo)
+        env = json.loads((self.root / ".claude" / "settings.json").read_text())["env"]
+        self.assertEqual(env["AGENT_MEMORY_BRIEFING_SKIP"].split(",")[0], "my-reviewer")
+        self.assertEqual(len(env["AGENT_MEMORY_BRIEFING_SKIP"].split(",")), 5)
+        self.assertEqual(env["AGENT_MEMORY_BRIEFING_TOKENS"], "*=500")
+
+    def test_git_guard_keeps_the_memory_cli_and_database_from_agents(self):
+        bash = lambda c: ce.guard_bash(self.repo, {"tool_name": "Bash", "tool_input": {"command": c}})  # noqa: E731
+        self.assertIsNotNone(bash("agent-memory briefing --agent concordia:implementer"))
+        self.assertIsNotNone(bash("cd /x && agent-memory apply < ops.json"))
+        self.assertIsNotNone(bash("sqlite3 ~/.local/share/agent-memory/memory.db 'select * from memories'"))
+        self.assertIsNone(bash("cat .claude/agent-memory/lead/MEMORY.md"))
+
+    def test_judging_roles_have_no_memory_tools(self):
+        for f in (ENGINE / "agents").glob("*.md"):
+            tools = next(l for l in f.read_text().splitlines() if l.startswith("tools:"))
+            has = "mcp__memory__" in tools
+            if f.stem in ce.JUDGING_ROLES:
+                self.assertFalse(has, f.stem)
+            self.assertEqual(has, f.stem in ("lead", "retro-analyst"), f.stem)
+            self.assertNotIn("mcp__memory__rollback", tools)
+
+    @unittest.skipUnless(os.environ.get("CONCORDIA_TEST_AGENT_MEMORY"), "set CONCORDIA_TEST_AGENT_MEMORY to an agent-memory command")
+    def test_with_the_real_server_feedback_reaches_the_implementer_and_a_pass_resolves_it(self):
+        """The build spec's criterion, against the real agent-memory CLI."""
+        from _evidence_fixtures import VERIFY
+        item = self.start_feature()
+        os.environ["AGENT_MEMORY_DB"] = str(self.tmp / "memory.db")
+        self.addCleanup(os.environ.pop, "AGENT_MEMORY_DB", None)
+        self.memory_on()
+        os.environ["CONCORDIA_MEMORY_CMD"] = os.environ["CONCORDIA_TEST_AGENT_MEMORY"]
+        cmd = os.environ["CONCORDIA_TEST_AGENT_MEMORY"].split()
+        brief = lambda: run([*cmd, "briefing", "--agent", "concordia:implementer", "--item", item], self.root).stdout  # noqa: E731
+        for stage in ("build", "verify"):
+            self.enter(stage)
+        self.write(item, "50-verify.md", VERIFY)
+        ce.ledger_append(self.repo, item, "stage.exited", {"stage": "verify"})
+        b = brief()
+        self.assertIn("Open feedback", b)
+        self.assertIn("AC-2 fail", b)
+        self.assertIn("FEAT-1:verify:exit", b)
+        self.write(item, "50-verify.md", VERIFY.replace("| AC-2 | fail |", "| AC-2 | pass |"))
+        ce.ledger_append(self.repo, item, "loop.started", {"key": "verify_to_build", "to": "build"})
+        self.enter("build"); self.enter("verify")
+        ce.ledger_append(self.repo, item, "stage.exited", {"stage": "verify"})
+        self.assertNotIn("AC-2 fail", brief())
 
 
 class TestWrappersFailSafe(RepoCase):

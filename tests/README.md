@@ -8,7 +8,11 @@ inline (a filled frame, design and plan for FEAT-1, and a two-request transcript
 opening other files; the longer ones the evidence tests need (a verification, a review, a build log, an ADR) live
 in `_evidence_fixtures.py`. `TestEvidence` is the spec for `packet evidence`: every row computed, the suite run
 once per working-tree state, the block re-rendered on request with `Note:` lines kept and both hashes in
-`gate.requested`. Add a test for every guard rule you change; the rules in `profiles/README.md` are the spec.
+`gate.requested`. `TestMemoryAdapter` is the spec for the optional memory adapter; it drives `fake_agent_memory.py`,
+a stand-in for the `agent-memory` CLI that logs the operations it receives. Set `CONCORDIA_TEST_AGENT_MEMORY` to a real
+`agent-memory` command (0.3.0 or later) to also run the acceptance criterion against the real server; the tests point
+`AGENT_MEMORY_DB` at a temp file and force `CONCORDIA_MEMORY_SERVER=0` elsewhere, so they never touch your own
+memory. Add a test for every guard rule you change; the rules in `profiles/README.md` are the spec.
 
 ## Dry runs
 
@@ -18,5 +22,7 @@ kinds on the finished repositories: inception ends with an authored baseline in 
 ends with a module map whose every row cites a file that exists, the import cycle found rather than assumed, every
 required capability executing, inferred ADRs, a filled contradictions table and `baseline-v1`. `dryrun_stubs.py` holds
 the stub agents; each writes in the exact shape its template requires, so a template change that breaks an agent's
-output breaks a dry run first. Known gap the runs report: `on_complete` actions (`concordia complete`) are not
+output breaks a dry run first. `TestMemoryAdapterInDryRun` runs inception twice, without and with the (fake) memory
+server, and asserts the ledgers are the same and the server received the checkpoints, the verify feedback and its
+resolution, and one rollback for the scripted design rejection. Known gap the runs report: `on_complete` actions (`concordia complete`) are not
 written; the inception run promotes the charter itself and says so.

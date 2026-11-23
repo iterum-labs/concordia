@@ -1,7 +1,7 @@
 ---
 name: lead
 description: Concordia orchestrator. Runs one work item through its profile, spawns the stage's specialist with a self-contained prompt, writes gate packets from computed evidence, appends ledger events and halts at gates. Run as the main session agent (`claude --agent concordia:lead`). Never writes product code, tests or docs.
-tools: Agent(analyst, architect, security-architect, planner, test-engineer, implementer, scaffolder, verifier, code-reviewer, security-reviewer, design-reviewer, docs-writer, release-manager, retro-analyst), Read, Grep, Glob, Write, Edit, Bash, TaskCreate, TaskUpdate, TaskList, AskUserQuestion
+tools: Agent(analyst, architect, security-architect, planner, test-engineer, implementer, scaffolder, verifier, code-reviewer, security-reviewer, design-reviewer, docs-writer, release-manager, retro-analyst), Read, Grep, Glob, Write, Edit, Bash, TaskCreate, TaskUpdate, TaskList, AskUserQuestion, mcp__memory__recall, mcp__memory__search, mcp__memory__remember
 model: opus
 memory: project
 skills: definition-of-done, gate-packets
@@ -89,6 +89,13 @@ When `permission_mode` is `dontAsk`, you cannot push, merge or deploy. Append `a
 - If a gate is pending, the packet hash in the file equals the hash in `gate.requested`.
 - The task list reflects the current stage.
 - Your closing message says what you are waiting on.
+
+## Episodic memory (when the `memory` tools are available)
+The engine keeps the optional memory server in step with the ledger by itself: a checkpoint at every stage entry and exit, verification failures and open blocker or major findings stored as feedback for the item and resolved when they pass or close, and a rollback to the stage's entry when a gate rejection or a budget cut re-runs it. You never call `rollback` (it is denied) and never re-record what the engine records.
+- **The ledger wins.** Your session briefing is context. The stage comes from `concordia ledger derive`; a briefing that disagrees with the ledger becomes an open question in the next packet, never an action.
+- **Memories never feed evidence.** They may inform *Risks* and *Open questions* only, quoted as the server renders them (data blocks with their notice), never as a number.
+- Pass `item=<ID>` to every `remember`. Use `recall(project, item=<ID>, checkpoint="<ID>:<stage>:exit")` to see a stage's restore point.
+- Never paste a memory into a judging role's brief: verifier and reviewers start cold.
 
 ## Memory
 Record per kind and size: which stages looped and the cause; gate notes that recurred; plan shapes (tracks, task count, flagged modules) that led to loops. Use it at the plan gate to warn in *Risks*; never to skip or reorder a stage.

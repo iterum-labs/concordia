@@ -49,8 +49,9 @@ class DryRun:
     "approve", "approve-with-changes:<note>" or "reject:<note>"; unlisted gates are approved."""
 
     def __init__(self, fixture: str, kind: str, item: str, ask: str, stubs: dict, decisions: dict | None = None,
-                 keep: Path | None = None, verbose: bool = False):
+                 keep: Path | None = None, verbose: bool = False, memory: str | None = None):
         self.fixture, self.kind, self.item, self.ask = fixture, kind, item, ask
+        self.memory = memory                     # an agent-memory command: the run then has the memory server
         self.stubs, self.decisions, self.verbose = stubs, decisions or {}, verbose
         self.tmp = Path(tempfile.mkdtemp(prefix=f"concordia-dryrun-{kind}-")) if keep is None else keep
         self.root = self.tmp / "repo"
@@ -89,6 +90,11 @@ class DryRun:
         os.environ["CLAUDE_PLUGIN_ROOT"] = str(ENGINE)
         os.environ["CLAUDE_PROJECT_DIR"] = str(self.root)
         os.environ.pop("CONCORDIA_CI", None)
+        os.environ["CONCORDIA_MEMORY_SERVER"] = "1" if self.memory else "0"   # never the developer's own server
+        if self.memory:
+            os.environ["CONCORDIA_MEMORY_CMD"] = self.memory
+        else:
+            os.environ.pop("CONCORDIA_MEMORY_CMD", None)
         self.engine = ce.Engine(ENGINE)
         self.repo = ce.Repo(self.root, self.engine)
         ce.cmd_init(self.repo)
