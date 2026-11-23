@@ -12,10 +12,16 @@ tiers:                               # profile stage tier → model passed on th
   lead: opus                         # the lead's own model when started with --agent concordia:lead
 
 prices:                              # USD per million tokens, used only for the estimate; tokens are the measure
-  prices_as_of: "2026-11-16"         # update when you change a value; history is re-priced at read time
-  opus:   { input_per_m: 0, output_per_m: 0, cache_read_per_m: 0, cache_write_per_m: 0 }   # fill from your provider's price list
-  sonnet: { input_per_m: 0, output_per_m: 0, cache_read_per_m: 0, cache_write_per_m: 0 }
-  haiku:  { input_per_m: 0, output_per_m: 0, cache_read_per_m: 0, cache_write_per_m: 0 }
+  prices_as_of: "2026-11-23"         # update when you change a value; history is re-priced at read time
+  # Anthropic API list prices for the current generation (Opus 5.5, Sonnet 5.5, Haiku 5.5, Fable 5.2), from the
+  # Claude API reference dated 2026-11-03. A key matches any model id that contains it, so an older model in the
+  # same family is priced at these rates too. cache_write is the 5-minute rate (1.25x input); 1-hour writes cost 2x.
+  # Haiku: rates for prompts of 100K tokens or fewer ($0.50 / $2.50 above that); its cache rates follow the
+  # standard multipliers (read 0.1x, write 1.25x).
+  opus:   { input_per_m: 4,    output_per_m: 20,   cache_read_per_m: 0.20, cache_write_per_m: 5 }
+  sonnet: { input_per_m: 2,    output_per_m: 10,   cache_read_per_m: 0.10, cache_write_per_m: 2.50 }
+  haiku:  { input_per_m: 0.10, output_per_m: 0.50, cache_read_per_m: 0.01, cache_write_per_m: 0.125 }
+  fable:  { input_per_m: 8,    output_per_m: 40,   cache_read_per_m: 0.20, cache_write_per_m: 10 }
   label: "at API list price"         # shown beside every USD figure
 
 budget_defaults:                     # used when a repo's quality bar has no row for a kind/size
