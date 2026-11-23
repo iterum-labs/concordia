@@ -195,6 +195,7 @@ class RepoCase(unittest.TestCase):
         os.environ["CLAUDE_PROJECT_DIR"] = str(self.root)
         os.environ.pop("CONCORDIA_CI", None)
         os.environ["CONCORDIA_MEMORY_SERVER"] = "0"          # never the developer's own memory server
+        os.environ["CONCORDIA_OWNER"] = "octo-owner"         # never the developer's own GitHub login
         for k in ("CONCORDIA_MEMORY_CMD", "FAKE_MEMORY_LOG", "FAKE_MEMORY_VERSION", "FAKE_MEMORY_FAIL"):
             os.environ.pop(k, None)
         self.engine = ce.Engine(ENGINE)
@@ -1075,6 +1076,41 @@ class TestComplete(RepoCase):
             probs = ce.profile_check(self.engine, "chore")
         self.assertIn("on_complete: unknown action deploy_everything", probs)
         self.assertIn("on_complete.create_item: kind must be one of the kinds", probs)
+
+
+class TestOwner(RepoCase):
+    def test_init_names_the_users_login_and_doctor_flags_a_placeholder(self):
+        self.assertIn("/docs/concordia/baseline/    @octo-owner", (self.root / ".github" / "CODEOWNERS").read_text())
+        self.assertIn("\nocto-owner\n", (self.repo.baseline / "approvers").read_text())
+        self.assertNotIn("iterum", (ENGINE / "repo-template" / ".github" / "CODEOWNERS").read_text())   # nobody's login ships
+        check = lambda: next(c for c in ce.doctor(self.repo, quick=True)["checks"] if c["check"] == "Gate approver named")  # noqa: E731
+        self.assertEqual(check()["result"], "green")
+        (self.repo.baseline / "approvers").write_text("{{owner}}\n")
+        self.assertEqual(check()["result"], "red")
+
+    def test_owner_falls_back_to_the_remote(self):
+        os.environ.pop("CONCORDIA_OWNER")
+        os.environ["CONCORDIA_CI"] = "1"                      # keeps gh out of it
+        try:
+            run(["git", "remote", "add", "origin", "git@github.com:acme-corp/shop.git"], self.root)
+            self.assertEqual(ce.owner_login(self.repo), "acme-corp")
+        finally:
+            os.environ.pop("CONCORDIA_CI")
+            os.environ["CONCORDIA_OWNER"] = "octo-owner"
+
+
+class TestReport(RepoCase):
+    def test_report_numbers_each_attempt_and_status_shows_the_size_and_completion(self):
+        self.start_feature()
+        for stage in ("frame", "frame", "design"):
+            ce.ledger_append(self.repo, "FEAT-1", "stage.entered", {"stage": stage})
+            ce.ledger_append(self.repo, "FEAT-1", "stage.exited", {"stage": stage})
+        rep = ce.report(self.repo, "FEAT-1")
+        self.assertEqual([(t["stage"], t["attempt"]) for t in rep["timeline"]], [("frame", 1), ("frame", 2), ("design", 1)])
+        row = next(r for r in ce.status(self.repo) if r["id"] == "FEAT-1")
+        self.assertEqual((row["size"], row["stage"]), ("M", "design"))
+        ce.ledger_append(self.repo, "FEAT-1", "item.completed", {})
+        self.assertEqual(next(r for r in ce.status(self.repo) if r["id"] == "FEAT-1")["stage"], "done")
 
 
 class TestWrappersFailSafe(RepoCase):

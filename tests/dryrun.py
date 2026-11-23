@@ -92,6 +92,7 @@ class DryRun:
         os.environ["CLAUDE_PROJECT_DIR"] = str(self.root)
         os.environ.pop("CONCORDIA_CI", None)
         os.environ["CONCORDIA_MEMORY_SERVER"] = "1" if self.memory else "0"   # never the developer's own server
+        os.environ["CONCORDIA_OWNER"] = "octo-owner"                         # never the developer's own login
         if self.memory:
             os.environ["CONCORDIA_MEMORY_CMD"] = self.memory
         else:

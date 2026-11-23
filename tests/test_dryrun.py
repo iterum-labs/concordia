@@ -52,7 +52,7 @@ class TestInceptionOnEmpty(DryRunCase):
         self.assertEqual([a["action"] for a in res["completion"]["actions"]], ["promote_frame_to_charter", "seed_memories"])
         charter = (run.repo.baseline / "charter.md").read_text()
         self.assertIn("**Promoted from:** INC-1/10-frame.md", charter)
-        self.assertIn("| On call | Novus |", charter)
+        self.assertIn("| On call | Robin |", charter)
         self.assertEqual(ce.artifact_check(run.repo, run.repo.baseline / "charter.md"), [])
         self.assertIn("pin both edges of every date range", (root / ".claude" / "agent-memory" / "test-engineer" / "MEMORY.md").read_text())
         self.assertTrue(ce.derive(run.repo, "INC-1")["completed"])

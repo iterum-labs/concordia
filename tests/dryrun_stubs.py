@@ -83,9 +83,9 @@ def inc_analyst(run: DryRun, attempt: int) -> None:
     ## On call and ownership
     | Role | Person |
     | --- | --- |
-    | Gate approver | Novus |
+    | Gate approver | Robin |
     | Production deploy reviewer | n/a for v0.1 (no production) |
-    | On call | Novus |
+    | On call | Robin |
 
     ## Open questions
     | Id | Question | Recommended answer | Status |
@@ -117,7 +117,7 @@ def inc_architect(run: DryRun, attempt: int) -> None:
     ## Module map
     | Module | Paths | Owner | Depends on | Flagged (auth / PII / payments / network / secrets) | Evidence | Confidence |
     | --- | --- | --- | --- | --- | --- | --- |
-    | roster | `src/roster/**`, `tests/**` | @novus | — | no | authored | high |
+    | roster | `src/roster/**`, `tests/**` | @robin | — | no | authored | high |
 
     ## Boundaries and rules
     | Rule | Enforced by | Evidence | Confidence |
@@ -162,7 +162,7 @@ def inc_architect(run: DryRun, attempt: int) -> None:
     # ADR-001 · Python standard library CLI, no framework
 
     **Status:** accepted
-    **Date:** 2026-11-16 · **Item:** INC-1 · **Deciders:** Novus (gate) · **Confidence (inferred only):** n/a
+    **Date:** 2026-11-16 · **Item:** INC-1 · **Deciders:** Robin (gate) · **Confidence (inferred only):** n/a
 
     ## Context
     The charter forbids third-party runtime dependencies and the tool is a two-command CLI maintained part-time. The
@@ -193,7 +193,7 @@ def inc_architect(run: DryRun, attempt: int) -> None:
     # ADR-002 · The roster lives in one JSON file in the repository
 
     **Status:** accepted
-    **Date:** 2026-11-16 · **Item:** INC-1 · **Deciders:** Novus (gate) · **Confidence (inferred only):** n/a
+    **Date:** 2026-11-16 · **Item:** INC-1 · **Deciders:** Robin (gate) · **Confidence (inferred only):** n/a
 
     ## Context
     The team already keeps the roster by hand; the charter's audit trail is git. A database would be the first
@@ -361,7 +361,7 @@ def inc_architect(run: DryRun, attempt: int) -> None:
       generated: []
       protected: []
     modules:
-      - { name: roster, paths: ["src/roster/**", "tests/**"], owner: "@novus", flagged: [] }
+      - { name: roster, paths: ["src/roster/**", "tests/**"], owner: "@robin", flagged: [] }
     environments: {}
     coverage: { tool: "", min_changed_files_pct: 80 }
     packages: []
@@ -964,7 +964,7 @@ def _release_md(run: DryRun, actions: list[tuple[str, str]], pr: str = "") -> No
     | Health check | n/a |
     | Rollback trigger | n/a |
     | Rollback command | n/a |
-    | On call | Novus |
+    | On call | Robin |
 
     ## Post-deploy
     - **Health at +5 min:** n/a · **Smoke on production:** n/a · **Rollback executed:** no
@@ -1400,7 +1400,7 @@ def disc_architect(run: DryRun, attempt: int) -> None:
     ## Environments and ownership
     | Role | Person or system |
     | --- | --- |
-    | Gate approver(s) | Novus |
+    | Gate approver(s) | Robin |
     | Production deploy reviewer | n/a (library; released by the backend) |
     | On call | shop backend on-call (inferred) |
     | Staging | none |

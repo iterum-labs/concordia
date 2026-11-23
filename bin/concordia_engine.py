@@ -1303,6 +1303,8 @@ def doctor(repo: Repo, quick: bool = False) -> dict:
     co_text = co.read_text(encoding="utf-8") if co.exists() else ""
     need = [".claude/", "docs/concordia/baseline/", ".github/workflows/"]
     add("Protected paths covered by CODEOWNERS", all(n in co_text for n in need), "missing: " + ", ".join(n for n in need if n not in co_text) if co_text else "no CODEOWNERS")
+    unfilled = [f for f in OWNER_FILES if "{{owner}}" in ((repo.root / f).read_text(encoding="utf-8") if (repo.root / f).exists() else "")]
+    add("Gate approver named", not unfilled, f"replace {{{{owner}}}} with a GitHub login in {', '.join(unfilled)}" if unfilled else "")
     if quick or not shutil.which("gh"):
         add("Branch protection: required check + review", None, "gh not available or --quick; verify in GitHub settings")
     elif not git(repo.root, "remote", "get-url", "origin"):
@@ -1368,8 +1370,25 @@ def doctor(repo: Repo, quick: bool = False) -> dict:
 
 
 # ----------------------------------------------------------------------------- init / start / status / report
+OWNER_FILES = (".github/CODEOWNERS", "docs/concordia/baseline/approvers")
+
+
+def owner_login(repo: Repo) -> str | None:
+    """The GitHub login init writes as gate approver and code owner: CONCORDIA_OWNER, else the authenticated `gh`
+    user, else the owner in the origin remote's URL. None when none of them is known."""
+    if os.environ.get("CONCORDIA_OWNER"):
+        return os.environ["CONCORDIA_OWNER"].strip().lstrip("@") or None
+    if shutil.which("gh") and os.environ.get("CONCORDIA_CI") != "1":
+        cp = sh(["gh", "api", "user", "--jq", ".login"], cwd=repo.root, timeout=15)
+        if cp.returncode == 0 and re.fullmatch(r"[A-Za-z0-9-]+", cp.stdout.strip()):
+            return cp.stdout.strip()
+    m = re.search(r"github\.com[:/]([A-Za-z0-9-]+)/", git(repo.root, "config", "--get", "remote.origin.url") or "")
+    return m.group(1) if m else None
+
+
 def cmd_init(repo: Repo, force_settings: bool = False) -> list[str]:
     src = repo.engine.root / "repo-template"
+    owner = owner_login(repo)
     written, skipped, merged = [], [], []
     for p in src.rglob("*"):
         if p.is_dir():
@@ -1412,7 +1431,10 @@ def cmd_init(repo: Repo, force_settings: bool = False) -> list[str]:
             skipped.append(rel.as_posix())
             continue
         dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(p, dst)
+        if rel.as_posix() in OWNER_FILES and owner:
+            dst.write_text(p.read_text(encoding="utf-8").replace("{{owner}}", owner), encoding="utf-8")
+        else:
+            shutil.copy2(p, dst)
         written.append(rel.as_posix())
     for name in ("charter.md", "architecture.md", "security.md", "conventions.md", "quality-bar.md", "backlog.md"):
         dst = repo.baseline / name
@@ -1723,7 +1745,8 @@ def status(repo: Repo) -> list[dict]:
         else:
             waiting = "lead: next stage"
         cost = cost_summary(repo, item)
-        out.append({"id": item, "kind": kind, "size": st.get("size") or "auto", "stage": st.get("stage") or "—",
+        out.append({"id": item, "kind": kind, "size": st.get("size") or (computed_size(repo, item) if kind in KINDS else "auto"),
+                    "stage": "done" if st["completed"] else (st.get("stage") or "—"),
                     "waiting": waiting, "loops": f"{st['loops'].get('verify_to_build', 0)}/{st['loops'].get('review_to_build', 0)}",
                     "tokens": cost["tokens"], "usd": cost["usd"], "budget_pct": round(100 * cost["tokens"] / budget) if budget else 0,
                     "completed": st["completed"]})
@@ -1735,11 +1758,12 @@ def status(repo: Repo) -> list[dict]:
 def report(repo: Repo, item: str) -> dict:
     events = ledger_read(repo, item)
     st = derive(repo, item)
-    timeline, open_stage = [], {}
+    timeline, open_stage, attempts = [], {}, {}
     for ev in events:
         d = ev["data"]
         if ev["event"] == "stage.entered":
-            open_stage = {"stage": d["stage"], "started": ev["ts"], "attempt": st["attempt"].get(d["stage"], 1)}
+            attempts[d["stage"]] = attempts.get(d["stage"], 0) + 1
+            open_stage = {"stage": d["stage"], "started": ev["ts"], "attempt": attempts[d["stage"]]}
         elif ev["event"] == "stage.exited" and open_stage:
             try:
                 dur = int((_dt.datetime.fromisoformat(ev["ts"]) - _dt.datetime.fromisoformat(open_stage["started"])).total_seconds())
@@ -2683,7 +2707,8 @@ def main(argv: list[str] | None = None) -> int:
             if a.json:
                 _print(r); return 0
             st = r["state"]
-            print(f"# {a.item} · {st['kind']} · size {st['size']} · stage {st['stage']} ({st['stage_status']})\n")
+            where = "completed" if st["completed"] else f"stage {st['stage']} ({st['stage_status']})"
+            print(f"# {a.item} · {st['kind']} · size {st['size'] or computed_size(repo, a.item)} · {where}\n")
             print("## Timeline\n| stage | attempt | started | duration s |\n| --- | --- | --- | --- |")
             for t in r["timeline"]:
                 print(f"| {t['stage']} | {t['attempt']} | {t['started']} | {t['duration_s']} |")
