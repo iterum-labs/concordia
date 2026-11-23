@@ -109,12 +109,16 @@ jobs:
                     "merge": approved("merge"),
                     "deploy-staging": approved("merge"),
                     "deploy-prod": approved("deploy"),
-                    "rollback": True}.get(act, False)
-              print(f"{act} {'run' if ok else 'blocked'}")
+                    "rollback": True,
+                    "tag": approved("merge"),
+                    "close-pr": a.get("on_complete", False),          # from concordia complete, after the last stage
+                    "archive-branch": a.get("on_complete", False)}.get(act, False)
+              print(f"{act} {'run' if ok else 'blocked'} {a.get('value', '')}".rstrip())
           PY
           cat actions.txt
           BRANCH=$(git rev-parse --abbrev-ref HEAD)
-          while read -r ACT VERDICT; do
+          ARCHIVE=""
+          while read -r ACT VERDICT VALUE; do
             [ "$VERDICT" = "run" ] || { concordia ledger append "$ITEM" note --data "{\"action\":\"$ACT\",\"result\":\"blocked: gate not approved\"}" --actor ci; continue; }
             case "$ACT" in
               push)           git push origin "HEAD:$BRANCH"; RESULT=ok ;;
@@ -123,9 +127,16 @@ jobs:
               deploy-staging) concordia cap run deploy-staging; RESULT=ok ;;
               deploy-prod)    concordia cap run deploy-prod; RESULT=ok ;;
               rollback)       concordia cap run rollback; RESULT=ok ;;
+              tag)            git fetch -q origin "$(gh repo view --json defaultBranchRef -q .defaultBranchRef.name)"; git tag "$VALUE" FETCH_HEAD; git push origin "refs/tags/$VALUE"; RESULT=ok ;;
+              close-pr)       PR=$(gh pr list --head "$BRANCH" --json number -q '.[0].number'); [ -z "$PR" ] || gh pr close "$PR" --comment "Closed by concordia complete: $ITEM is done and its code is not merged."; RESULT=ok ;;
+              archive-branch) ARCHIVE=1; RESULT=ok ;;   # after the ledger commit below, so the archive holds the full record
               *)              RESULT="unknown action" ;;
             esac
             concordia ledger append "$ITEM" action.executed --data "{\"action\":\"$ACT\",\"result\":\"$RESULT\",\"run_id\":\"${{ github.run_id }}\"}" --actor ci --privileged
           done < actions.txt
           git add -A docs/concordia
           git diff --cached --quiet || { git config user.name "concordia-executor"; git config user.email "concordia-executor@users.noreply.github.com"; git commit -m "chore($ITEM): actions executed (run ${{ github.run_id }})"; git push origin "HEAD:$BRANCH"; }
+          if [ -n "$ARCHIVE" ]; then
+            git push origin "HEAD:refs/tags/archive/$ITEM"
+            git push origin --delete "$BRANCH"
+          fi

@@ -37,7 +37,6 @@ class TestInceptionOnEmpty(DryRunCase):
         self.assertEqual(git(root, "status", "--porcelain"), "")                          # committed, not just written
         for f in ("charter.md", "architecture.md", "security.md", "conventions.md", "quality-bar.md", "capabilities.yaml", "backlog.md"):
             self.assertFalse(ce.untouched_template(run.repo, run.repo.baseline / f), f)   # every baseline file was authored
-        self.assertIn("Promoted from INC-1", (run.repo.baseline / "charter.md").read_text())
         st = res["state"]
         self.assertEqual(st["gates"]["design"]["status"], "approve")
         self.assertEqual(st["loops"], {"gate_reject": 1, "verify_to_build": 1})            # the scripted rejection and loop
@@ -49,7 +48,14 @@ class TestInceptionOnEmpty(DryRunCase):
         self.assertEqual(matrix["gaps"], [])
         self.assertTrue(all(r["tests"] for r in matrix["criteria"]), matrix["criteria"])   # every AC has a named test
         self.assertEqual(sum(1 for a in res["actions"] if a["action"] == "merge"), 1)
-        self.assertIn("promote_frame_to_charter performed by the dry run", res["findings"][0])
+        # concordia complete: the approved frame became the charter, the retro's role note was seeded
+        self.assertEqual([a["action"] for a in res["completion"]["actions"]], ["promote_frame_to_charter", "seed_memories"])
+        charter = (run.repo.baseline / "charter.md").read_text()
+        self.assertIn("**Promoted from:** INC-1/10-frame.md", charter)
+        self.assertIn("| On call | Novus |", charter)
+        self.assertEqual(ce.artifact_check(run.repo, run.repo.baseline / "charter.md"), [])
+        self.assertIn("pin both edges of every date range", (root / ".claude" / "agent-memory" / "test-engineer" / "MEMORY.md").read_text())
+        self.assertTrue(ce.derive(run.repo, "INC-1")["completed"])
         packet = (run.repo.item_dir("INC-1") / "gates" / "GATE-merge.md").read_text()
         self.assertIn("| Verification | pass 3 · fail 0 · blocked 0 · loops 1 |", packet)   # engine-rendered evidence
         self.assertIn("Previous decision: **reject**", (run.repo.item_dir("INC-1") / "gates" / "GATE-design.md").read_text())
@@ -82,7 +88,13 @@ class TestDiscoveryOnBrownfield(DryRunCase):
         self.assertEqual(git(root, "status", "--porcelain"), "")
         self.assertTrue((run.repo.item_dir("DISC-1") / "evidence" / "ci-lint.diff").exists())   # the protected CI change is left for the owner
         self.assertNotIn("make lint", (root / ".github" / "workflows" / "ci.yml").read_text())  # …and no agent wrote it
-        self.assertTrue(any("create_items_from_backlog" in f for f in res["findings"]))
+        # concordia complete: one chore item per remaining remediation entry, each pointing back at DISC-1
+        chores = res["completion"]["actions"][0]
+        self.assertEqual(chores, {"action": "create_items_from_backlog", "items": ["CHORE-1", "CHORE-2", "CHORE-3", "CHORE-4"]})
+        for c in chores["items"]:
+            created = ce.ledger_read(run.repo, c)[0]
+            self.assertEqual((created["event"], created["data"]["kind"], created["data"]["parent"]), ("item.created", "chore", "DISC-1"))
+        self.assertEqual(run.repo.current, "DISC-1")
 
 
 

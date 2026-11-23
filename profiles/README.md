@@ -58,7 +58,8 @@ budget:
   source: quality-bar         # tokens per stage and per item come from baseline/quality-bar.md for this kind and size
   tighten: {}                 # optional explicit caps; a profile may lower a budget, never raise it
 
-on_complete: []               # actions after learn: create_item, close_pr, archive_branch, merge_adr_to_baseline, tag
+on_complete: []               # run by `concordia complete` after the last stage: promote_frame_to_charter, seed_memories,
+                              # create_item, create_items_from_backlog, merge_adr_to_baseline, close_pr, archive_branch, tag
 ```
 
 ## Conditions

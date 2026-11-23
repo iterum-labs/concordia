@@ -31,7 +31,7 @@ Then, in a project in the below order:
 
 ## 🧪 Run the tests
 
-    python3 -m unittest discover -s tests -v          # 51 tests, about 25 s (the three dry runs are ~8 s each)
+    python3 -m unittest discover -s tests -v          # 58 tests, about 25 s (the three dry runs are ~8 s each)
     CONCORDIA_TEST_AGENT_MEMORY=agent-memory python3 -m unittest discover -s tests   # also against a real memory server
     python3 tests/dryrun.py inception -v              # one dry run, step by step
     python3 tests/dryrun.py discovery --keep /tmp/d   # leave the finished repository behind to inspect
@@ -74,6 +74,7 @@ Engine:
 | `concordia init`                                                                 | Write the repo template, merge the settings fragment, pin `engine.lock`                                                                                                                                   |                                                                                     |
 | `concordia doctor [--quick]`                                                     | Readiness: lock, settings rules, baseline + gate, capabilities executed, audit, CODEOWNERS, branch protection, staging health, memory server, clean tree → `readiness.md`, allowed kinds, exit 1 when red |                                                                                     |
 | `concordia start <kind> <ID> --ask "…" [--size]`                                 | Create the item folder, `00-ask.md`, `item.created`, set `.current`                                                                                                                                       |                                                                                     |
+| `concordia complete [<ID>] [--dry-run] [--json]` | After the last stage: run the profile's `on_complete` actions (charter promotion, role notes, follow-up items, a spike's approved ADR, branch actions as `action.requested`), then `item.completed`; refuses while a gate, action or escalation is open; only the lead may run it |
 | `concordia ledger append <ID> <event> --data JSON`                               | Append an agent event (hash-chained); privileged events refused                                                                                                                                           |                                                                                     |
 | `concordia packet evidence <ID> --gate <g> [--write] [--json] [--no-run]`        | Render the gate's evidence block (every value computed; `unknown (reason)` where it cannot be); `--write` puts it under `## Evidence` in the packet, keeping `Note:` annotations                          |                                                                                     |
 | `concordia ledger request <ID> --gate <g> [--no-render] [--no-run]`              | Re-render the evidence block into `gates/GATE-<g>.md`, stamp the packet hash, append `gate.requested` with both hashes                                                                                    |                                                                                     |
@@ -127,4 +128,4 @@ These are the assumptions the implementation makes about the host; each is a fiv
 
 ## Not implemented in this version
 
-`upgrade` migrates nothing but the lock (it refuses under pending gates and records the version change); `on_complete` actions are validated but not executed (`concordia complete` is not written); the OpenTelemetry comparison is specified in the design and reserved for the next version; the memory adapter does not reach CI (headless runs have no memory). `CODEOWNERS` and the `approvers` file name the owner's GitHub login (`iterum-labs`); the GitHub workflows still reference `OWNER/concordia-engine` and `vars.CONCORDIA_ENGINE_REPO`, to be set before the GitHub surface is used.
+`upgrade` migrates nothing but the lock (it refuses under pending gates and records the version change); the OpenTelemetry comparison is specified in the design and reserved for the next version; the memory adapter does not reach CI (headless runs have no memory). `CODEOWNERS` and the `approvers` file name the owner's GitHub login (`iterum-labs`); the GitHub workflows still reference `OWNER/concordia-engine` and `vars.CONCORDIA_ENGINE_REPO`, to be set before the GitHub surface is used.
