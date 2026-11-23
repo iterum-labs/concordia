@@ -1,0 +1,69 @@
+schema: 1
+kind: spike
+prefix: SPK
+branch: "spike/{id}"
+summary: Time-boxed investigation that ends in a decision (an ADR), never in merged code.
+
+size:
+  default: S                                     # the timebox in the frame is the real size control
+
+stages:
+  - name: frame
+    agents: [{ role: analyst }]
+    tier: judgment
+    template: 10-frame-spike.md
+    output: 10-frame.md
+    checks: [artifact-schema, rubric, criteria-have-disqualifiers, timebox-present]
+    gate: frame
+
+  - name: build                                  # experiments on a throwaway branch
+    agents: [{ role: implementer }]
+    mode: sequential
+    isolation: worktree
+    tier: judgment                               # prototyping is a judgment activity
+    template: 40-build.md
+    output: 40-build.md
+    checks: [artifact-schema, timebox-guard]     # timebox-guard: stop when tokens or hours in the frame are spent
+
+  - name: verify
+    agents: [{ role: verifier }]
+    tier: execution
+    template: 50-verify.md                       # evidence per C-n, with numbers and conditions
+    output: 50-verify.md
+    checks: [artifact-schema, every-criterion-has-evidence]
+    loop_to: build
+
+  - name: review
+    agents: [{ role: design-reviewer }]          # adversarial challenge of the recommendation
+    tier: judgment
+    template: 60-review.md
+    output: [60-review.md, "adr/ADR-*.md"]       # the recommendation is written as a proposed ADR
+    checks: [artifact-schema, disqualifiers-applied]
+    gate: decision
+
+  - name: learn
+    agents: [{ role: retro-analyst }]
+    tier: cheap
+    template: 80-learn.md
+    output: 80-learn.md
+    checks: [artifact-schema]
+
+gates:
+  frame:    { packet: frame-spike, evidence: frame }
+  decision: { packet: decision,    evidence: decision }
+  baseline: { packet: baseline,    evidence: baseline, when: { any: [proposals_exist] }, after: review }
+  budget:   { packet: budget,      evidence: budget,   when: engine }
+
+loops:
+  verify_to_build: 1
+  gate_reject: 1
+
+budget:
+  source: quality-bar
+  tighten:
+    item_tokens_from_frame: true                 # the frame's timebox tokens cap the item
+
+on_complete:
+  - { action: merge_adr_to_baseline }            # the accepted ADR becomes a baseline proposal / ADR
+  - { action: close_pr, merge: false }
+  - { action: archive_branch }                   # prototype code is never merged

@@ -1,0 +1,88 @@
+schema: 1
+kind: hotfix
+prefix: HOT
+branch: "hotfix/{id}"
+summary: "Compressed path for a production incident: reproduce, fix with a regression test, verify, merge gate, deploy gate. A full bugfix item is created afterwards for design and review."
+
+size:
+  default: S                                     # a hotfix larger than S is a bugfix; the frame check enforces it
+
+stages:
+  - name: frame
+    agents: [{ role: analyst }]
+    tier: judgment
+    template: 10-frame-bugfix.md                 # reproduction and severity; must be S1 or S2
+    output: 10-frame.md
+    checks: [artifact-schema, severity-is-s1-or-s2, suspected-modules-named]
+    # no frame gate: the merge packet carries the reproduction; the owner sees it there
+
+  - name: build
+    agents:
+      - { role: test-engineer }                  # regression test first, even now
+      - { role: implementer }
+    mode: sequential
+    isolation: worktree
+    tier: judgment                               # a hotfix is a judgment task: smallest safe change
+    template: 40-build.md
+    output: 40-build.md
+    checks: [artifact-schema, test-guard, single-module-boundary]
+
+  - name: verify
+    agents: [{ role: verifier }]
+    tier: execution
+    template: 50-verify.md
+    output: 50-verify.md
+    checks: [artifact-schema]
+    loop_to: build
+
+  - name: review
+    agents: [{ role: security-reviewer, when: { any: [touches_flagged] } }]   # code review happens in the follow-up item
+    tier: judgment
+    template: 60-review.md
+    output: 60-review.md
+    checks: [artifact-schema]
+    loop_to: build
+    gate: merge                                  # compressed packet: reproduction + diff + verify table
+
+  - name: release
+    tier: execution
+    template: 70-release.md
+    output: 70-release.md
+    checks: [artifact-schema]
+    steps:
+      - { agent: release-manager, action: version }           # patch
+      - { agent: release-manager, action: push }
+      - { agent: release-manager, action: pr }
+      - { agent: release-manager, action: merge }
+      - { agent: release-manager, action: deploy-staging, when: { any: [staging_defined] } }
+      - { agent: verifier,        action: smoke,          when: { any: [staging_defined] } }
+      - { gate: deploy }
+      - { agent: release-manager, action: deploy-prod }
+      - { agent: release-manager, action: post-deploy }
+
+  - name: learn
+    agents: [{ role: retro-analyst }]
+    tier: judgment
+    template: 80-learn.md
+    output: 80-learn.md
+    checks: [artifact-schema, which-stage-should-have-caught-it]
+
+gates:
+  merge:  { packet: merge-hotfix, evidence: merge,  requires: [verify_pass, doctor_green], review_post_hoc: true }   # review happens in the follow-up BUG item
+  deploy: { packet: deploy,       evidence: deploy, when: { any: [production_defined] }, requires: [staging_smoke_pass] }
+  budget: { packet: budget,       evidence: budget, when: engine }
+
+loops:
+  verify_to_build: 1
+  review_to_build: 1
+  gate_reject: 1
+
+budget:
+  source: quality-bar
+
+on_complete:
+  - action: create_item                          # the post-hoc path: full design, review and docs
+    kind: bugfix
+    parent: "{id}"
+    ask_from: 10-frame.md
+    note: "Post-hoc design and review of hotfix {id}; the fix is already in production."

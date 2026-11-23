@@ -1,0 +1,7 @@
+{
+  "name": "concordia",
+  "version": "0.1.0",
+  "description": "Concordia: a gated, profile-driven SDLC engine for Claude Code. Specialists per stage, owner gates recorded in an append-only ledger, enforcement by hooks.",
+  "author": { "name": "Concordia maintainers" },
+  "hooks": "./hooks/hooks.json"
+}

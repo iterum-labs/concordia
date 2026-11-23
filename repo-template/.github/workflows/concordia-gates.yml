@@ -1,0 +1,58 @@
+# GitHub surface for gates. A pull-request review whose body begins with
+#   /concordia:gate <approve|approve-with-changes|reject> <gate> "<note>"
+# becomes the same gate.decided ledger event the terminal skill writes, then the resume workflow is dispatched.
+# Only reviewers listed in docs/concordia/baseline/approvers (one GitHub login per line) may decide.
+name: concordia-gates
+on:
+  pull_request_review:
+    types: [submitted]
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write
+jobs:
+  record:
+    if: startsWith(github.event.review.body, '/concordia:gate')
+    runs-on: ubuntu-latest
+    env:
+      CONCORDIA_CI: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.ref }}
+          token: ${{ secrets.CONCORDIA_GATES_TOKEN || secrets.GITHUB_TOKEN }}
+      - name: Install the pinned engine
+        run: |
+          set -euo pipefail
+          VERSION=$(python3 -c "import json;print(json.load(open('docs/concordia/engine.lock'))['engine_version'])")
+          git clone --depth 1 --branch "v${VERSION}" "${{ vars.CONCORDIA_ENGINE_REPO || 'https://github.com/OWNER/concordia-engine' }}" .concordia-engine
+          python3 -m pip install --quiet pyyaml
+          echo "$PWD/.concordia-engine/bin" >> "$GITHUB_PATH"
+      - name: Verify the reviewer may decide gates
+        run: |
+          set -euo pipefail
+          grep -qx "${{ github.event.review.user.login }}" docs/concordia/baseline/approvers \
+            || { echo "::error::${{ github.event.review.user.login }} is not an approver"; exit 1; }
+      - name: Record the decision
+        id: record
+        env:
+          BODY: ${{ github.event.review.body }}
+          REVIEW_ID: ${{ github.event.review.id }}
+          PR_BRANCH: ${{ github.event.pull_request.head.ref }}
+        run: |
+          set -euo pipefail
+          # Parse: /concordia:gate <decision> <gate> "<note>"
+          DECISION=$(echo "$BODY" | head -1 | awk '{print $2}')
+          GATE=$(echo "$BODY" | head -1 | awk '{print $3}')
+          NOTE=$(echo "$BODY" | head -1 | sed -E 's/^[^"]*"(.*)".*$/\1/; t; s/.*//')
+          ITEM=$(echo "$PR_BRANCH" | sed -E 's#^[a-z]+/([A-Z]+-[0-9]+).*#\1#')
+          concordia ledger gate --item "$ITEM" --gate "$GATE" --decision "$DECISION" --note "$NOTE" --surface github --ref "$REVIEW_ID"
+          git config user.name "concordia-gates"; git config user.email "concordia-gates@users.noreply.github.com"
+          git add "docs/concordia/work/$ITEM/ledger.jsonl" "docs/concordia/work/$ITEM/state.json"
+          git commit -m "chore($ITEM): gate $GATE $DECISION (github review $REVIEW_ID)"
+          git push origin "HEAD:$PR_BRANCH"
+          echo "item=$ITEM" >> "$GITHUB_OUTPUT"
+      - name: Resume the item
+        run: gh workflow run concordia-resume.yml -f item="${{ steps.record.outputs.item }}" -r "${{ github.event.pull_request.head.ref }}"
+        env:
+          GH_TOKEN: ${{ secrets.CONCORDIA_GATES_TOKEN || secrets.GITHUB_TOKEN }}

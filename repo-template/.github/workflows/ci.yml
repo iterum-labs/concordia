@@ -1,0 +1,42 @@
+# Concordia CI check. Runs the same three capabilities the agents run, through the same contract.
+# Branch protection must require the "concordia / checks" job before anything merges.
+name: concordia
+on:
+  pull_request:
+  push:
+    branches: [main, master]
+concurrency:
+  group: concordia-ci-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  checks:
+    name: checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CONCORDIA_CI: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the pinned engine
+        run: |
+          set -euo pipefail
+          VERSION=$(python3 -c "import json;print(json.load(open('docs/concordia/engine.lock'))['engine_version'])")
+          git clone --depth 1 --branch "v${VERSION}" "${{ vars.CONCORDIA_ENGINE_REPO || 'https://github.com/OWNER/concordia-engine' }}" .concordia-engine
+          python3 -m pip install --quiet pyyaml
+          echo "$PWD/.concordia-engine/bin" >> "$GITHUB_PATH"
+          echo "CLAUDE_PLUGIN_ROOT=$PWD/.concordia-engine" >> "$GITHUB_ENV"
+      # Stack-specific setup belongs here (setup-node, setup-python, caches) and nowhere else.
+      - name: test
+        run: concordia cap run test
+      - name: lint
+        run: concordia cap run lint
+      - name: audit
+        run: concordia cap run audit
+      - name: ledger integrity
+        if: always()
+        run: |
+          set -euo pipefail
+          for item in docs/concordia/work/*/; do
+            [ -f "$item/ledger.jsonl" ] && concordia ledger verify "$(basename "$item")"
+          done
+          exit 0

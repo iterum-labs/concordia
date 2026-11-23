@@ -1,0 +1,4 @@
+# Concordia: these paths require the gate approver's review on every pull request.
+/.claude/                    @OWNER
+/docs/concordia/baseline/    @OWNER
+/.github/workflows/          @OWNER

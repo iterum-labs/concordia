@@ -1,0 +1,750 @@
+"""Engine tests. Each test builds a real git repository in a temp dir, initialises it with the engine, and drives
+the CLI functions and the hook guards exactly as Claude Code would (hook JSON on stdin for the wrapper tests).
+
+Run:  python3 -m unittest discover -s tests -v
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ENGINE = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ENGINE / "bin"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import concordia_engine as ce  # noqa: E402
+
+
+def run(cmd, cwd, env=None, check=True):
+    e = dict(os.environ)
+    e.update(env or {})
+    return subprocess.run(cmd, cwd=cwd, env=e, capture_output=True, text=True, check=check)
+
+
+FRAME = """<!-- concordia: kind=frame-feature schema=1 -->
+# FEAT-1 · Brief
+
+## Problem
+Users forget passwords and support spends an hour a day resetting them.
+
+## Users and situations
+| User | Situation | Today they… | Success looks like |
+| --- | --- | --- | --- |
+| member | returning after weeks | reset password | signs in from an email link |
+
+## Scope
+### In
+- magic-link sign-in
+### Out
+- SSO
+
+## Acceptance criteria
+| Id | Given | When | Then | Priority |
+| --- | --- | --- | --- | --- |
+| AC-1 | a registered email | the user requests a link | an email with a single-use link is sent within 30 s | must |
+| AC-2 | a link issued 16 minutes ago | the user opens it | 410 link.expired and no session | must |
+
+## Non-functional requirements
+| Id | Requirement | Target (number) | Measured how |
+| --- | --- | --- | --- |
+| NFR-1 | redeem latency | p95 < 300 ms | staging smoke |
+
+## Constraints and dependencies
+- existing mail provider
+
+## Size inputs
+| Input | Value |
+| --- | --- |
+| Modules likely touched (from module map) | auth |
+| Flagged modules touched (auth, PII, payments, network, secrets) | {flagged} |
+| Data or schema change expected | no |
+| External contract change expected | no |
+
+## Open questions
+| Id | Question | Recommended answer | Status |
+| --- | --- | --- | --- |
+| OQ-1 | link TTL? | **15 min** | assumed |
+
+## Since the last gate
+First request.
+"""
+
+DESIGN = """<!-- concordia: kind=design-delta schema=1 -->
+# FEAT-1 · Design
+
+## Approach
+Hash tokens, single-use rows, HTTP 410 on expiry.
+
+## Design elements
+| Id | Element | Satisfies | Module(s) | Kind (new / changed / removed) |
+| --- | --- | --- | --- | --- |
+| D-1 | LinkService.issue | AC-1 | auth | new |
+| D-2 | LinkService.redeem with expiry | AC-2 | auth | new |
+
+## Coverage check
+| Criterion | Covered by |
+| --- | --- |
+| AC-1 | D-1 |
+| AC-2 | D-2 |
+
+## Contracts
+| Contract | Change | Compatibility | Announced how |
+| --- | --- | --- | --- |
+| POST /auth/link | new | n/a | changelog |
+
+## Data changes
+| Store | Change | Migration | Rollback | Volume / duration |
+| --- | --- | --- | --- | --- |
+
+## Decisions
+| ADR | Decision | Supersedes |
+| --- | --- | --- |
+| ADR-014 | store hashes | — |
+
+## Modules touched
+| Module | Flagged | Owner | Why touched |
+| --- | --- | --- | --- |
+| auth | yes | @you | token flow |
+
+**Touches a flagged area:** yes → security-architect required: yes
+
+## Risks
+| Risk | Likelihood | Impact | Mitigation (D-n or T-n) |
+| --- | --- | --- | --- |
+| redeem storm | M | H | D-2 rate limit |
+
+## Test strategy
+| Criterion | Level (unit / integration / e2e) | Where | Notes |
+| --- | --- | --- | --- |
+| AC-1 | integration | tests/auth | |
+
+## Threat model
+Added by security-architect.
+
+## Since the last gate
+First request.
+"""
+
+PLAN = """<!-- concordia: kind=plan schema=1 -->
+# FEAT-1 · Plan
+
+## Size
+| Input | Value |
+| --- | --- |
+| Modules crossed | 1 |
+| Files expected | 4 |
+| Data or schema change | no |
+| External contract change | no |
+| Flagged module | yes |
+| **Computed size** | M |
+| **owner override at gate** | |
+
+## Tracks
+| Track | File set (globs) | Tasks | Worktree branch |
+| --- | --- | --- | --- |
+| 1 | `src/auth/**`, `tests/auth/**` | T-1, T-2 | feature/FEAT-1/track-1 |
+| 2 | `src/mail/**`, `tests/mail/**` | T-3 | feature/FEAT-1/track-2 |
+
+## Tasks
+| Id | Title | Satisfies | Files | Acceptance test | Tier | Track | Depends on | Size |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| T-1 | issue link | AC-1, D-1 | src/auth/link.py | tests/auth/test_link.py::test_ac_1_issue | execution | 1 | — | S |
+| T-2 | expiry | AC-2, D-2 | src/auth/link.py | tests/auth/test_link.py::test_ac_2_expired | execution | 1 | T-1 | S |
+| T-3 | mail template | AC-1 | src/mail/tpl.py | tests/mail/test_tpl.py::test_ac_1_mail | execution | 2 | — | S |
+
+## Coverage check
+| Criterion | Tasks |
+| --- | --- |
+| AC-1 | T-1, T-3 |
+| AC-2 | T-2 |
+
+## Order of work
+1. T-1
+2. T-2
+
+## Loop risk
+None recorded.
+
+## Since the last gate
+First request.
+"""
+
+TRANSCRIPT = "\n".join(json.dumps(x) for x in [
+    {"type": "user", "timestamp": "2026-11-16T10:00:00Z", "message": {"role": "user", "content": "go"}},
+    {"type": "assistant", "timestamp": "2026-11-16T10:00:05Z", "message": {"role": "assistant", "model": "claude-sonnet-4-5", "usage": {"input_tokens": 1000, "output_tokens": 200, "cache_read_input_tokens": 5000, "cache_creation_input_tokens": 100}}},
+    {"type": "assistant", "timestamp": "2026-11-16T10:01:05Z", "message": {"role": "assistant", "model": "claude-sonnet-4-5", "usage": {"input_tokens": 1500, "output_tokens": 300, "cache_read_input_tokens": 6000, "cache_creation_input_tokens": 0}}},
+])
+
+
+class RepoCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="concordia-test-"))
+        self.root = self.tmp / "repo"
+        self.root.mkdir()
+        run(["git", "init", "-q", "-b", "main"], self.root)
+        run(["git", "config", "user.email", "t@example.com"], self.root)
+        run(["git", "config", "user.name", "t"], self.root)
+        (self.root / "README.md").write_text("# demo\n")
+        run(["git", "add", "."], self.root); run(["git", "commit", "-qm", "init"], self.root)
+        os.environ["CLAUDE_PLUGIN_ROOT"] = str(ENGINE)
+        os.environ["CLAUDE_PROJECT_DIR"] = str(self.root)
+        os.environ.pop("CONCORDIA_CI", None)
+        self.engine = ce.Engine(ENGINE)
+        self.repo = ce.Repo(self.root, self.engine)
+        ce.cmd_init(self.repo)
+        shutil.rmtree(ce.cache_dir(self.repo), ignore_errors=True)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    # helpers
+    def green(self, allowed=None):
+        ce.write_json(self.repo.docs / "readiness.json", {"verdict": "green", "allowed_kinds": allowed or ce.KINDS,
+                                                          "tree": ce.code_tree(self.repo), "memory_server": False})
+
+    def real_caps(self, test_rc=0, lint_rc=0):
+        caps = self.repo.capabilities
+        caps["commands"]["test"] = {"cmd": f"exit {test_rc}"}
+        caps["commands"]["test-changed"] = {"cmd": f"exit {test_rc}", "required": False}
+        caps["commands"]["test-one"] = {"cmd": "test -n \"$TEST\" && exit %d" % test_rc, "required": False}
+        caps["commands"]["lint"] = {"cmd": f"exit {lint_rc}"}
+        caps["commands"]["audit"] = {"cmd": "exit 0"}
+        caps["commands"]["fmt"] = {"cmd": "exit 0"}
+        caps["commands"]["build"] = {"cmd": "exit 0"}
+        caps["commands"]["smoke"] = {"cmd": "exit 0"}
+        caps["modules"] = [{"name": "auth", "paths": ["src/auth/**"], "flagged": True}, {"name": "mail", "paths": ["src/mail/**"]}]
+        import yaml
+        (self.repo.baseline / "capabilities.yaml").write_text(yaml.safe_dump(caps, sort_keys=False))
+
+    def start_feature(self):
+        self.green()
+        ce.cmd_start(self.repo, "feature", "FEAT-1", "Passwordless sign-in with magic links", "M")
+        return "FEAT-1"
+
+    def write(self, item, name, text):
+        p = self.repo.item_dir(item) / name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text)
+        return p
+
+    def packet(self, item, gate):
+        tpl = (ENGINE / "templates" / "gates" / "GATE.md").read_text()
+        text = tpl.replace("{{gate}}", gate).replace("{{ID}}", item).replace("{{gate title}}", gate).replace("{{kind}}", "feature") \
+            .replace("{{size}}", "M").replace("{{n}}", "1").replace("{{timestamp}}", "t").replace("{{evidence}}", "| x | 1 |").replace("{{pr}}", "#1") \
+            .replace("{{one line: approve the <artifact> at <path>}}", "approve")
+        return self.write(item, f"gates/GATE-{gate}.md", text)
+
+
+class TestProfilesAndInit(RepoCase):
+    def test_all_profiles_valid(self):
+        for k in ce.KINDS:
+            self.assertEqual(ce.profile_check(self.engine, k), [], k)
+
+    def test_init_is_idempotent_and_pins_lock(self):
+        lock = self.repo.lock
+        self.assertEqual(lock["engine_version"], self.engine.version)
+        before = {p: p.read_text() for p in self.root.rglob("*") if p.is_file() and ".git/" not in str(p)}
+        ce.cmd_init(self.repo)
+        after = {p: p.read_text() for p in self.root.rglob("*") if p.is_file() and ".git/" not in str(p)}
+        self.assertEqual(before, after)
+        settings = ce.read_json(self.root / ".claude" / "settings.json")
+        for rule in ce.REQUIRED_DENY:
+            self.assertIn(rule, settings["permissions"]["deny"])
+
+    def test_doctor_on_empty_repo_allows_only_inception(self):
+        r = ce.doctor(self.repo, quick=True)
+        self.assertEqual(r["verdict"], "red")
+        self.assertEqual(r["allowed_kinds"], ["inception"])
+        self.assertTrue((self.repo.baseline / "readiness.md").exists())
+
+    def test_doctor_with_code_allows_only_discovery(self):
+        (self.root / "src").mkdir(); (self.root / "src" / "app.py").write_text("print(1)\n")
+        r = ce.doctor(self.repo, quick=True)
+        self.assertEqual(r["allowed_kinds"], ["discovery"])
+
+    def test_doctor_executes_capabilities(self):
+        self.real_caps(test_rc=1)
+        r = ce.doctor(self.repo)
+        caps = next(c for c in r["checks"] if c["check"].startswith("Capabilities"))
+        self.assertEqual(caps["result"], "red")
+        self.assertIn("test: exit 1", caps["detail"])
+
+
+class TestLedgerAndGates(RepoCase):
+    def test_start_refused_when_readiness_forbids(self):
+        self.green(allowed=["inception"])
+        with self.assertRaises(ce.UserError):
+            ce.cmd_start(self.repo, "feature", "FEAT-1", "x", "M")
+
+    def test_start_creates_item_and_state(self):
+        item = self.start_feature()
+        self.assertEqual(self.repo.current, item)
+        st = ce.derive(self.repo, item)
+        self.assertEqual(st["kind"], "feature"); self.assertEqual(st["size"], "M")
+        self.assertIn("Passwordless", (self.repo.item_dir(item) / "00-ask.md").read_text())
+        self.assertEqual(ce.ledger_verify(self.repo, item), [])
+
+    def test_ledger_chain_detects_tampering(self):
+        item = self.start_feature()
+        ce.ledger_append(self.repo, item, "stage.entered", {"stage": "frame"})
+        p = ce.ledger_path(self.repo, item)
+        lines = p.read_text().splitlines()
+        ev = json.loads(lines[0]); ev["data"]["kind"] = "hotfix"
+        lines[0] = json.dumps(ev, sort_keys=True); p.write_text("\n".join(lines) + "\n")
+        self.assertTrue(ce.ledger_verify(self.repo, item))
+
+    def test_agents_cannot_write_privileged_events(self):
+        item = self.start_feature()
+        with self.assertRaises(ce.UserError):
+            ce.ledger_append(self.repo, item, "gate.decided", {"gate": "frame"})
+
+    def test_gate_request_and_decide_with_hash(self):
+        item = self.start_feature()
+        ce.ledger_append(self.repo, item, "stage.entered", {"stage": "frame"})
+        self.write(item, "10-frame.md", FRAME.format(flagged="no"))
+        ce.ledger_append(self.repo, item, "stage.exited", {"stage": "frame"})
+        pk = self.packet(item, "frame")
+        ce.gate_request(self.repo, item, "frame", pk)
+        self.assertIn("**Packet hash:** `", pk.read_text())
+        st = ce.derive(self.repo, item)
+        self.assertEqual(st["pending_gate"]["gate"], "frame")
+        with self.assertRaises(ce.UserError):
+            ce.gate_decide(self.repo, item, "design", "approve", "", "terminal", "s1")
+        with self.assertRaises(ce.UserError):
+            ce.gate_decide(self.repo, item, "frame", "reject", "", "terminal", "s1")   # note required
+        ce.gate_decide(self.repo, item, "frame", "approve", "", "terminal", "s1")
+        st = ce.derive(self.repo, item)
+        self.assertEqual(st["gates"]["frame"]["status"], "approve"); self.assertIsNone(st["pending_gate"])
+
+    def test_decide_fails_when_packet_changed(self):
+        item = self.start_feature()
+        ce.ledger_append(self.repo, item, "stage.entered", {"stage": "frame"})
+        ce.ledger_append(self.repo, item, "stage.exited", {"stage": "frame"})
+        pk = self.packet(item, "frame")
+        ce.gate_request(self.repo, item, "frame", pk)
+        pk.write_text(pk.read_text().replace("## TL;DR", "## TL;DR\nchanged after request"))
+        with self.assertRaises(ce.UserError) as cm:
+            ce.gate_decide(self.repo, item, "frame", "approve", "", "terminal", "s1")
+        self.assertIn("hash mismatch", str(cm.exception))
+
+
+class TestArtifactsAndTrace(RepoCase):
+    def test_frame_passes_and_defects_are_named(self):
+        item = self.start_feature()
+        p = self.write(item, "10-frame.md", FRAME.format(flagged="no"))
+        self.assertEqual(ce.artifact_check(self.repo, p, item), [])
+        bad = FRAME.format(flagged="no").replace("| AC-2 | a link issued 16 minutes ago | the user opens it | 410 link.expired and no session | must |",
+                                                 "| AC-2 | a link issued 16 minutes ago | the user opens it |  | must |")
+        p.write_text(bad)
+        probs = ce.artifact_check(self.repo, p, item)
+        self.assertTrue(any("AC-2" in x and "Given/When/Then" in x for x in probs), probs)
+        p.write_text(FRAME.format(flagged="no").replace("## Scope\n", "## Scoop\n"))
+        self.assertTrue(any("missing section '## Scope'" in x for x in ce.artifact_check(self.repo, p, item)))
+
+    def test_plan_may_not_schedule_a_protected_path(self):
+        item = self.start_feature()
+        self.write(item, "10-frame.md", FRAME.format(flagged="no")); self.write(item, "20-design.md", DESIGN)
+        p = self.write(item, "30-plan.md", PLAN.replace("| AC-1, D-1 | src/auth/link.py |", "| AC-1, D-1 | src/auth/link.py, .github/workflows/ci.yml |", 1))
+        probs = ce.artifact_check(self.repo, p, item)
+        self.assertTrue(any("protected path(s) .github/workflows/ci.yml" in x for x in probs), probs)
+
+    def test_guidance_comments_are_invisible_to_the_schema(self):
+        """Templates carry worked examples in HTML comments; an agent that keeps them must not be graded on them."""
+        item = self.start_feature()
+        noise = ("<!-- GOOD:\n## Not a section\n| Id | Given | When | Then | Priority |\n| --- | --- | --- | --- | --- |\n"
+                 "| AC-99 | example | example | example | must |\nunfilled {{placeholder}} in an example -->\n")
+        p = self.write(item, "10-frame.md", FRAME.format(flagged="no").replace("## Acceptance criteria\n", noise + "## Acceptance criteria\n"))
+        self.assertEqual(ce.artifact_check(self.repo, p, item), [])
+        self.assertNotIn("AC-99", {r.get("id") for r in ce.rows(ce.table_under(p.read_text(), "Acceptance criteria"))})
+        self.assertNotIn((2, "Not a section"), ce.headings(p.read_text()))
+        for tpl in (ENGINE / "templates").rglob("*.md"):   # no template leaks an example into its schema
+            self.assertFalse([h for _, h in ce.headings(tpl.read_text()) if h.startswith("GOOD") or h.startswith("BAD")], tpl)
+
+    def test_plan_references_must_resolve_upstream(self):
+        item = self.start_feature()
+        self.write(item, "10-frame.md", FRAME.format(flagged="no"))
+        self.write(item, "20-design.md", DESIGN)
+        p = self.write(item, "30-plan.md", PLAN)
+        self.assertEqual(ce.artifact_check(self.repo, p, item), [])
+        p.write_text(PLAN.replace("| T-2 | expiry | AC-2, D-2 |", "| T-2 | expiry | AC-9, D-2 |"))
+        self.assertTrue(any("AC-9" in x for x in ce.artifact_check(self.repo, p, item)))
+        p.write_text(PLAN.replace("| 2 | `src/mail/**`, `tests/mail/**` |", "| 2 | `src/auth/**`, `tests/mail/**` |"))
+        self.assertTrue(any("share file-set" in x for x in ce.artifact_check(self.repo, p, item)))
+
+    def test_trace_matrix_finds_tests_and_gaps(self):
+        item = self.start_feature()
+        self.real_caps()
+        self.write(item, "10-frame.md", FRAME.format(flagged="yes"))
+        self.write(item, "20-design.md", DESIGN)
+        self.write(item, "30-plan.md", PLAN)
+        (self.root / "tests" / "auth").mkdir(parents=True)
+        (self.root / "tests" / "auth" / "test_link.py").write_text("def test_ac_1_issue():\n    pass\n")
+        m = ce.trace_matrix(self.repo, item)
+        ac1 = next(r for r in m["criteria"] if r["criterion"] == "AC-1")
+        ac2 = next(r for r in m["criteria"] if r["criterion"] == "AC-2")
+        self.assertEqual(ac1["tasks"], ["T-1", "T-3"]); self.assertEqual(ac1["tests"], ["tests/auth/test_link.py"])
+        self.assertEqual(ac2["tests"], [])
+        self.assertTrue(any("AC-2" in g and "tests not found" in g for g in m["gaps"]))
+
+    def test_conditions_and_bugfix_design_skip(self):
+        item = self.start_feature()
+        self.real_caps()
+        self.write(item, "10-frame.md", FRAME.format(flagged="yes"))
+        facts = ce.conditions(self.repo, item)
+        self.assertTrue(facts["touches_flagged"]); self.assertFalse(facts["data_change"]); self.assertTrue(facts["size_M"])
+        self.assertTrue(ce.evaluate({"any": ["data_change", {"all": ["touches_flagged", {"not": "size_L"}]}]}, facts))
+        bug = self.engine.profile("bugfix")
+        quiet = dict(facts, touches_flagged=False, crosses_modules=False, data_change=False, severity_s1=False)
+        self.assertEqual([s["name"] for s in ce.active_stages(bug, quiet)][:3], ["frame", "plan", "build"])
+        self.assertEqual(ce.next_stage(bug, quiet, "frame")["name"], "plan")
+        self.assertEqual(ce.gate_before(bug, quiet, "plan"), "frame")
+        self.assertEqual(ce.next_stage(bug, facts, "frame")["name"], "design")
+
+    def test_size_overrides_merge_gates_and_add_reviewers(self):
+        item = self.start_feature()
+        feat = self.engine.profile("feature")
+        facts = ce.conditions(self.repo, item)
+        small = dict(facts, size_S=True, size_M=False, size_L=False)
+        large = dict(facts, size_S=False, size_M=False, size_L=True)
+        self.assertEqual(ce.gate_before(feat, facts, "plan"), "design")        # M: design gate halts before plan
+        self.assertIsNone(ce.gate_before(feat, small, "plan"))                 # S: no halt between design and plan
+        self.assertEqual(ce.gate_before(feat, small, "build"), "design")       # S: one packet named after the first gate
+        self.assertEqual(ce.gate_before(feat, facts, "build"), "plan")
+        design = ce.stage_by_name(feat, "design")
+        self.assertNotIn("design-reviewer", ce.allowed_roles(feat, facts, design))
+        self.assertIn("design-reviewer", ce.allowed_roles(feat, large, design))
+
+
+class TestGuards(RepoCase):
+    def spawn(self, role):
+        return {"tool_name": "Agent", "tool_input": {"subagent_type": f"concordia:{role}", "prompt": "x"}}
+
+    def test_gate_guard_follows_profile_and_gates(self):
+        item = self.start_feature()
+        self.real_caps()
+        self.assertIsNone(ce.guard_agent(self.repo, self.spawn("analyst")))
+        self.assertIn("not part of the frame stage", ce.guard_agent(self.repo, self.spawn("implementer"))["hookSpecificOutput"]["permissionDecisionReason"])
+        self.assertIsNone(ce.guard_agent(self.repo, {"tool_input": {"subagent_type": "Explore"}}))   # not a concordia role
+        ce.ledger_append(self.repo, item, "stage.entered", {"stage": "frame"})
+        self.write(item, "10-frame.md", FRAME.format(flagged="no"))
+        ce.ledger_append(self.repo, item, "stage.exited", {"stage": "frame"})
+        self.assertIn("not approved", ce.guard_agent(self.repo, self.spawn("architect"))["hookSpecificOutput"]["permissionDecisionReason"])
+        ce.gate_request(self.repo, item, "frame", self.packet(item, "frame"))
+        self.assertIsNotNone(ce.guard_agent(self.repo, self.spawn("architect")))
+        ce.gate_decide(self.repo, item, "frame", "approve", "", "terminal", "s")
+        self.assertIsNone(ce.guard_agent(self.repo, self.spawn("architect")))
+        # conditional agent: security-architect only when flagged
+        self.assertIn("conditional", ce.guard_agent(self.repo, self.spawn("security-architect"))["hookSpecificOutput"]["permissionDecisionReason"])
+        self.write(item, "10-frame.md", FRAME.format(flagged="yes"))
+        self.assertIsNone(ce.guard_agent(self.repo, self.spawn("security-architect")))
+
+    def test_gate_guard_reject_rerun_and_loops(self):
+        item = self.start_feature()
+        self.real_caps()
+        ce.ledger_append(self.repo, item, "stage.entered", {"stage": "frame"})
+        self.write(item, "10-frame.md", FRAME.format(flagged="no"))
+        ce.ledger_append(self.repo, item, "stage.exited", {"stage": "frame"})
+        ce.gate_request(self.repo, item, "frame", self.packet(item, "frame"))
+        ce.gate_decide(self.repo, item, "frame", "reject", "scope too wide", "terminal", "s")
+        self.assertIsNone(ce.guard_agent(self.repo, self.spawn("analyst")))          # re-run allowed
+        self.assertIsNotNone(ce.guard_agent(self.repo, self.spawn("architect")))     # next stage still blocked
+        # build requires doctor green; loops re-enter build
+        for stage in ("design", "plan"):
+            ce.ledger_append(self.repo, item, "stage.entered", {"stage": stage}); ce.ledger_append(self.repo, item, "stage.exited", {"stage": stage})
+        for g in ("frame", "design", "plan"):
+            ce.gate_request(self.repo, item, g, self.packet(item, g)); ce.gate_decide(self.repo, item, g, "approve", "", "terminal", "s")
+        self.write(item, "20-design.md", DESIGN); self.write(item, "30-plan.md", PLAN)
+        ce.write_json(self.repo.docs / "readiness.json", {"verdict": "red", "allowed_kinds": ce.KINDS, "tree": "x"})
+        self.assertIn("readiness", ce.guard_agent(self.repo, self.spawn("implementer"))["hookSpecificOutput"]["permissionDecisionReason"])
+        self.green()
+        self.assertIsNone(ce.guard_agent(self.repo, self.spawn("implementer")))
+        ce.ledger_append(self.repo, item, "stage.entered", {"stage": "build"}); ce.ledger_append(self.repo, item, "stage.exited", {"stage": "build"})
+        ce.ledger_append(self.repo, item, "stage.entered", {"stage": "verify"}); ce.ledger_append(self.repo, item, "stage.exited", {"stage": "verify"})
+        self.assertIsNotNone(ce.guard_agent(self.repo, self.spawn("implementer")))   # verify exited, no loop declared → review next
+        for _ in range(3):
+            ce.ledger_append(self.repo, item, "loop.started", {"key": "verify_to_build", "to": "build"})
+        self.assertIsNone(ce.guard_agent(self.repo, self.spawn("implementer")))
+        ce.ledger_append(self.repo, item, "loop.started", {"key": "verify_to_build", "to": "build"})
+        self.assertIn("loop budget", ce.guard_agent(self.repo, self.spawn("implementer"))["hookSpecificOutput"]["permissionDecisionReason"])
+
+    def bash(self, cmd):
+        return ce.guard_bash(self.repo, {"tool_name": "Bash", "tool_input": {"command": cmd}})
+
+    def test_git_guard(self):
+        self.real_caps()
+        self.assertIsNotNone(self.bash("git push origin main"))
+        self.assertIsNotNone(self.bash("git push --force origin feature/x"))
+        self.assertIsNotNone(self.bash("git push -f"))
+        self.assertIsNotNone(self.bash("git commit --no-verify -m x"))
+        self.assertIsNotNone(self.bash("git reset --hard HEAD~1"))
+        self.assertIsNotNone(self.bash("rm -rf ."))
+        self.assertIsNone(self.bash("rm -rf build/tmp"))
+        self.assertIsNotNone(self.bash("echo x >> docs/concordia/work/FEAT-1/ledger.jsonl"))
+        self.assertIsNotNone(self.bash("concordia ledger gate --item FEAT-1 --gate frame --decision approve"))
+        self.assertIsNotNone(self.bash("concordia ledger append FEAT-1 gate.decided --data '{}'"))
+        self.assertIsNone(self.bash("concordia ledger append FEAT-1 stage.entered --data '{\"stage\":\"frame\"}'"))
+        self.assertIsNone(self.bash("git commit -m 'feat(FEAT-1): x'"))
+        self.assertIsNone(self.bash("git push origin feature/FEAT-1"))
+        self.assertIsNone(self.bash("concordia cap run test"))
+        # ci_only and raw stack commands
+        caps = self.repo.capabilities
+        caps["commands"]["deploy-prod"] = {"cmd": "kubectl rollout prod", "ci_only": True}
+        caps["commands"]["test"] = {"cmd": "pytest -q"}
+        import yaml
+        (self.repo.baseline / "capabilities.yaml").write_text(yaml.safe_dump(caps, sort_keys=False))
+        self.assertIsNotNone(self.bash("concordia cap run deploy-prod"))
+        self.assertIsNotNone(self.bash("kubectl rollout prod"))
+        self.assertIsNotNone(self.bash("pytest -q tests/x.py"))
+        self.assertIsNone(self.bash("pytest-cov --version"))
+
+    def path(self, tool, p, cwd=None):
+        h = {"tool_name": tool, "tool_input": {"file_path": str(self.root / p)}}
+        if cwd:
+            h["cwd"] = str(cwd)
+        return ce.guard_path(self.repo, h)
+
+    def test_path_guard_protects_and_scopes(self):
+        item = self.start_feature()
+        self.real_caps()
+        self.assertIsNotNone(self.path("Edit", ".claude/settings.json"))
+        self.assertIsNotNone(self.path("Write", f"docs/concordia/work/{item}/ledger.jsonl"))
+        self.assertIsNotNone(self.path("Read", ".env"))
+        self.assertIsNone(self.path("Read", "src/app.py"))
+        self.assertIsNotNone(self.path("Edit", "docs/concordia/baseline/architecture.md"))
+        self.assertIsNotNone(self.path("Edit", f"docs/concordia/work/{item}/00-ask.md"))
+        ce.ledger_append(self.repo, item, "stage.entered", {"stage": "frame"})
+        self.assertIsNone(self.path("Write", f"docs/concordia/work/{item}/10-frame.md"))
+        self.assertIsNotNone(self.path("Write", f"docs/concordia/work/{item}/20-design.md"))
+        self.assertIsNone(self.path("Write", f"docs/concordia/work/{item}/gates/GATE-frame.md"))
+
+    def test_track_boundary_in_worktree(self):
+        item = self.start_feature()
+        self.real_caps()
+        self.write(item, "30-plan.md", PLAN)
+        ce.ledger_append(self.repo, item, "stage.entered", {"stage": "build"})
+        run(["git", "add", "-A"], self.root); run(["git", "commit", "-qm", "wip"], self.root)
+        wt = self.tmp / "wt1"
+        run(["git", "worktree", "add", "-q", "-b", "feature/FEAT-1/track-1", str(wt)], self.root)
+        self.assertIsNone(self.path("Edit", "src/auth/link.py", cwd=wt))
+        self.assertIsNotNone(self.path("Edit", "src/mail/tpl.py", cwd=wt))
+        self.assertIsNone(self.path("Edit", f"docs/concordia/work/{item}/40-build.md", cwd=wt))
+
+    def test_stop_guards(self):
+        item = self.start_feature()
+        self.real_caps(test_rc=1)
+        ce.ledger_append(self.repo, item, "stage.entered", {"stage": "build"})
+        probs = ce.stop_tests(self.repo, {"agent_type": "concordia:implementer", "agent_id": "a1", "cwd": str(self.root)})
+        self.assertTrue(probs and "test-changed" in probs[0])
+        self.assertEqual(ce.stop_tests(self.repo, {"agent_type": "concordia:verifier", "cwd": str(self.root)}), [])
+        self.real_caps(test_rc=0)
+        self.assertEqual(ce.stop_tests(self.repo, {"agent_type": "concordia:implementer", "agent_id": "a1", "cwd": str(self.root)}), [])
+        # artifact guard: analyst must leave a valid frame
+        ce.ledger_append(self.repo, item, "stage.entered", {"stage": "frame"})
+        self.assertTrue(ce.stop_artifacts(self.repo, {"agent_type": "concordia:analyst"}))
+        self.write(item, "10-frame.md", FRAME.format(flagged="no"))
+        self.assertEqual(ce.stop_artifacts(self.repo, {"agent_type": "concordia:analyst"}), [])
+        self.assertEqual(ce.stop_artifacts(self.repo, {"agent_type": "concordia:implementer"}), [])   # not this stage's role
+
+    def test_task_done_runs_declared_test(self):
+        item = self.start_feature()
+        self.real_caps(test_rc=0)
+        self.write(item, "30-plan.md", PLAN)
+        self.assertEqual(ce.task_done(self.repo, {"task_subject": "T-1 issue link"}), [])
+        self.real_caps(test_rc=1)
+        self.assertTrue(ce.task_done(self.repo, {"task_subject": "T-1 issue link"}))
+        self.assertEqual(ce.task_done(self.repo, {"task_subject": "unrelated"}), [])
+
+
+class TestCost(RepoCase):
+    def test_transcript_usage_and_cost_meter(self):
+        item = self.start_feature()
+        ce.ledger_append(self.repo, item, "stage.entered", {"stage": "build"})
+        t = self.tmp / "agent-1.jsonl"; t.write_text(TRANSCRIPT + "\n")
+        u = ce.transcript_usage(t)
+        self.assertEqual(u["tokens"], {"input": 2500, "output": 500, "cache_read": 11000, "cache_write": 100})
+        self.assertEqual(u["model"], "claude-sonnet-4-5"); self.assertEqual(u["wall_s"], 65)
+        self.assertIsNone(ce.transcript_usage(self.tmp / "nothing.jsonl")["tokens"])
+        ce.cost_meter(self.repo, {"agent_type": "concordia:implementer", "agent_transcript_path": str(t)})
+        self.repo.engine.config["prices"]["sonnet"] = {"input_per_m": 3, "output_per_m": 15, "cache_read_per_m": 0.3, "cache_write_per_m": 3.75}
+        c = ce.cost_summary(self.repo, item)
+        self.assertEqual(c["tokens"], 14100); self.assertAlmostEqual(c["usd"], 0.0187, places=4)   # 2500*3 + 500*15 + 11000*0.3 + 100*3.75 = 18675 µ$
+        self.assertEqual(c["by_stage"]["build"]["tokens"], 14100)
+        # lead transcript is metered incrementally
+        main = self.tmp / "main.jsonl"; main.write_text(TRANSCRIPT + "\n")
+        ce.cost_meter(self.repo, {"transcript_path": str(main)})
+        self.assertIsNone(ce.cost_meter(self.repo, {"transcript_path": str(main)}))   # nothing new
+        main.write_text(TRANSCRIPT + "\n" + TRANSCRIPT.splitlines()[1] + "\n")
+        ev = ce.cost_meter(self.repo, {"transcript_path": str(main)})
+        self.assertEqual(ev["data"]["tokens"]["input"], 1000)
+
+    def test_budget_guard(self):
+        item = self.start_feature()
+        self.real_caps()
+        for _ in range(40):
+            ce.ledger_append(self.repo, item, "stage.cost", {"stage": "frame", "tokens": {"input": 60000, "output": 10000}})
+        out = ce.guard_budget(self.repo, {"tool_input": {"subagent_type": "concordia:analyst"}})
+        self.assertIsNotNone(out); self.assertIn("budget", out["hookSpecificOutput"]["permissionDecisionReason"])
+        self.assertIsNone(ce.guard_budget(self.repo, {"tool_input": {"subagent_type": "Explore"}}))
+
+
+class TestCliAndHooks(RepoCase):
+    def test_hook_wrappers_speak_hook_json(self):
+        self.start_feature()
+        env = {"CLAUDE_PROJECT_DIR": str(self.root), "CLAUDE_PLUGIN_ROOT": str(ENGINE)}
+        cp = subprocess.run([sys.executable, str(ENGINE / "hooks" / "git-guard.py")], input=json.dumps({"tool_name": "Bash", "tool_input": {"command": "git push origin main"}}),
+                            capture_output=True, text=True, env={**os.environ, **env})
+        self.assertEqual(cp.returncode, 0)
+        self.assertEqual(json.loads(cp.stdout)["hookSpecificOutput"]["permissionDecision"], "deny")
+        cp = subprocess.run([sys.executable, str(ENGINE / "hooks" / "gate-guard.py")], input=json.dumps({"tool_name": "Agent", "tool_input": {"subagent_type": "concordia:analyst"}}),
+                            capture_output=True, text=True, env={**os.environ, **env})
+        self.assertEqual((cp.returncode, cp.stdout.strip()), (0, ""))
+        cp = subprocess.run([sys.executable, str(ENGINE / "hooks" / "test-guard.py")], input=json.dumps({"agent_type": "concordia:implementer", "cwd": str(self.root)}),
+                            capture_output=True, text=True, env={**os.environ, **env})
+        self.assertEqual(cp.returncode, 2); self.assertIn("not configured", cp.stderr)
+
+    def test_cli_round_trip(self):
+        item = self.start_feature()
+        self.real_caps()
+        c = [sys.executable, str(ENGINE / "bin" / "concordia"), "--root", str(self.root)]
+        self.assertEqual(run(c + ["profile", "check"], self.root).returncode, 0)
+        self.assertEqual(run(c + ["ledger", "append", item, "stage.entered", "--data", '{"stage":"frame"}'], self.root).returncode, 0)
+        self.write(item, "10-frame.md", FRAME.format(flagged="no"))
+        self.assertEqual(run(c + ["artifact", "check", str(self.repo.item_dir(item) / "10-frame.md")], self.root).returncode, 0)
+        self.assertEqual(run(c + ["ledger", "append", item, "stage.exited", "--data", '{"stage":"frame"}'], self.root).returncode, 0)
+        self.packet(item, "frame")
+        self.assertEqual(run(c + ["ledger", "request", item, "--gate", "frame"], self.root).returncode, 0)
+        bad = run(c + ["ledger", "append", item, "action.executed", "--data", "{}", "--privileged"], self.root, check=False)
+        self.assertEqual(bad.returncode, 1); self.assertIn("CONCORDIA_CI", bad.stderr)
+        ok = run(c + ["ledger", "gate", "--item", item, "--gate", "frame", "--decision", "approve", "--surface", "terminal", "--session", "s"], self.root)
+        self.assertIn("recorded gate.decided", ok.stdout)
+        nxt = json.loads(run(c + ["profile", "next", item], self.root).stdout)
+        self.assertEqual(nxt["stage"], "design"); self.assertEqual(nxt["gate_before"], "frame")
+        st = run(c + ["status"], self.root).stdout
+        self.assertIn(item, st); self.assertIn("lead: next stage", st)
+        rep = run(c + ["report", item], self.root).stdout
+        self.assertIn("## Gates", rep); self.assertIn("approve", rep)
+        self.assertEqual(run(c + ["ledger", "verify", item], self.root).stdout.strip(), "ok")
+        self.assertEqual(run(c + ["cap", "run", "test-one", "--env", "TEST=tests/x.py::t"], self.root, check=False).returncode, 0)
+        self.assertEqual(run(c + ["cap", "run", "test-one"], self.root, check=False).returncode, 1)
+
+
+class TestEvidence(RepoCase):
+    """`packet evidence`: every row computed, re-rendered into the packet on request, annotations kept, hash stamped."""
+
+    def staged(self):
+        from _evidence_fixtures import ADR_014, BUILD, REVIEW, VERIFY  # noqa: F401
+        item = self.start_feature()
+        self.real_caps()
+        ce.ledger_append(self.repo, item, "stage.entered", {"stage": "frame"})
+        self.write(item, "10-frame.md", FRAME.format(flagged="yes"))
+        ce.ledger_append(self.repo, item, "stage.exited", {"stage": "frame"})
+        self.write(item, "20-design.md", DESIGN)
+        self.write(item, "30-plan.md", PLAN)
+        self.write(item, "40-build.md", BUILD)
+        self.write(item, "50-verify.md", VERIFY)
+        self.write(item, "60-review.md", REVIEW)
+        ce.ledger_append(self.repo, item, "stage.cost", {"stage": "frame", "loop": 1, "agent": "analyst", "model": "claude-opus-4", "tier": "judgment",
+                                                         "tokens": {"input": 1000, "output": 200, "cache_read": 0, "cache_write": 0}, "wall_s": 90})
+        return item
+
+    def value(self, ev, check):
+        return next(r["value"] for r in ev["rows"] if r["check"] == check)
+
+    def test_frame_design_plan_rows_are_computed(self):
+        from _evidence_fixtures import ADR_014
+        item = self.staged()
+        f = ce.evidence(self.repo, item, "frame")
+        self.assertEqual(self.value(f, "Acceptance criteria"), "2 (must 2 · should 0)")
+        self.assertEqual(self.value(f, "Criteria that are Given/When/Then"), "2 of 2")
+        self.assertEqual(self.value(f, "Open questions"), "open 0 · assumed 1 · answered 0")
+        self.assertIn("flagged yes", self.value(f, "Size inputs")); self.assertIn("computed size M", self.value(f, "Size inputs"))
+        self.assertEqual(self.value(f, "Scope out lines"), "1")
+        d = ce.evidence(self.repo, item, "design")
+        self.assertEqual(self.value(d, "AC → D coverage"), "2 of 2 covered")
+        self.assertIn("ADR-014 (file missing)", self.value(d, "ADRs"))          # the design names an ADR nobody wrote
+        self.assertEqual(self.value(d, "Threat model present"), "no")          # flagged module, prose instead of a table
+        self.assertEqual(self.value(d, "Contracts changed"), "1, breaking 0")
+        self.write(item, "adr/ADR-014.md", ADR_014)
+        self.assertEqual(self.value(ce.evidence(self.repo, item, "design"), "ADRs"), "1, each with ≥ 1 rejected alternative: yes")
+        p = ce.evidence(self.repo, item, "plan")
+        self.assertEqual(self.value(p, "T → AC coverage"), "2 of 2 ACs; tasks without a test 0")
+        self.assertEqual(self.value(p, "Tracks"), "2, file-set overlap: none")
+        self.assertEqual(self.value(p, "Largest task"), "S, T-1")
+        self.assertEqual(self.value(p, "Loop-risk note present"), "yes")
+        self.write(item, "30-plan.md", PLAN.replace("`src/mail/**`, `tests/mail/**`", "`src/auth/**`, `tests/mail/**`"))
+        self.assertIn("1∩2: src/auth/**", self.value(ce.evidence(self.repo, item, "plan"), "Tracks"))
+
+    def test_merge_rows_count_verdicts_findings_diff_and_run_the_suite_once(self):
+        item = self.staged()
+        (self.root / "src" / "auth").mkdir(parents=True); (self.root / "src" / "auth" / "link.py").write_text("x = 1\n")
+        run(["git", "checkout", "-qb", "feature/FEAT-1"], self.root); run(["git", "add", "src"], self.root)
+        run(["git", "commit", "-qm", "feat(FEAT-1): link (Task: T-1)"], self.root)
+        m = ce.evidence(self.repo, item, "merge")
+        self.assertEqual(self.value(m, "Verification"), "pass 1 · fail 1 · blocked 0 · loops 0")
+        self.assertEqual(self.value(m, "Findings"), "blocker 1 · major 1 · minor 0 · nit 1 · open 2")
+        self.assertTrue(self.value(m, "Test suite").startswith("pass ·"))
+        self.assertIn("files 1 · +1 −0 · commits 1 (vs main)", self.value(m, "Diff"))
+        self.assertTrue(self.value(m, "Deviations from plan").startswith("1 (T-2:"))
+        self.assertTrue(self.value(m, "Test changes for review").startswith("1 ("))
+        self.assertIn("tokens 1,200", self.value(m, "Cost to date"))
+        self.assertEqual(m["tables"][0]["title"], "Traceability matrix")
+        m2 = ce.evidence(self.repo, item, "merge")
+        self.assertIn("cached for this tree", self.value(m2, "Test suite"))   # same tree: the suite did not run again
+        self.assertNotIn("cached", self.value(m, "Test suite")); self.assertEqual(self.value(m, "Test suite").split(" (")[0], self.value(m2, "Test suite").split(" (")[0])
+        (self.root / "src" / "auth" / "link.py").write_text("x = 2\n")
+        self.assertNotIn("cached", self.value(ce.evidence(self.repo, item, "merge"), "Test suite"))
+        self.real_caps(test_rc=1)
+        (self.root / "src" / "auth" / "link.py").write_text("x = 3\n")
+        self.assertTrue(self.value(ce.evidence(self.repo, item, "merge"), "Test suite").startswith("fail ·"))
+
+    def test_request_renders_evidence_keeps_notes_and_binds_the_hash(self):
+        item = self.staged()
+        pk = self.packet(item, "frame")
+        self.assertIn("| x | 1 |", pk.read_text())                            # what an agent might have typed
+        ev = ce.gate_request(self.repo, item, "frame", pk)
+        text = pk.read_text()
+        self.assertNotIn("| x | 1 |", text)                                   # replaced by the computed block
+        self.assertIn("| Acceptance criteria | 2 (must 2 · should 0) |", text)
+        self.assertEqual(ce.evidence_hash_in(text), ev["data"]["evidence_hash"])
+        self.assertEqual(ce.packet_hash(pk), ev["data"]["packet_hash"])
+        ce.gate_decide(self.repo, item, "frame", "reject", "AC-2 needs the DST case", "terminal", "s1")
+        pk.write_text(text.replace("Evidence hash:", "Note: AC-2 will gain a DST row on re-run.\nEvidence hash:"))
+        ce.gate_request(self.repo, item, "frame", pk)
+        text = pk.read_text()
+        self.assertEqual(text.count("Note: AC-2 will gain a DST row"), 1)     # annotation survives a re-render, once
+        self.assertEqual(text.count("Evidence hash:"), 1)
+        self.assertIn("## Risks you should weigh", text)                      # the sections after Evidence are intact
+        pk.write_text(text.replace("## Evidence", "## Proof"))
+        with self.assertRaises(ce.UserError):
+            ce.gate_request(self.repo, item, "frame", pk)
+
+    def test_baseline_decision_reaches_the_baseline_ledger(self):
+        self.green()
+        ce.cmd_start(self.repo, "discovery", "DISC-1", "Onboard the billing service")
+        pk = self.packet("DISC-1", "baseline")
+        ce.gate_request(self.repo, "DISC-1", "baseline", pk)
+        self.assertIn("| Doctor | green", pk.read_text())
+        ce.gate_decide(self.repo, "DISC-1", "baseline", "approve", "", "terminal", "s1")
+        bl = [e for e in ce.ledger_read(self.repo, "baseline") if e["event"] == "gate.decided"]
+        self.assertEqual(bl[-1]["data"]["item"], "DISC-1")
+        self.assertEqual(ce.derive(self.repo, "DISC-1")["gates"]["baseline"]["status"], "approve")
+
+    def test_cli_packet_evidence(self):
+        item = self.staged()
+        self.packet(item, "plan")
+        env = {"CLAUDE_PLUGIN_ROOT": str(ENGINE), "CLAUDE_PROJECT_DIR": str(self.root)}
+        c = [sys.executable, str(ENGINE / "bin" / "concordia_engine.py"), "packet", "evidence", item]
+        self.assertEqual(json.loads(run(c + ["--gate", "plan", "--json"], self.root, env).stdout)["gate"], "plan")
+        self.assertIn("written into", run(c + ["--gate", "plan", "--write"], self.root, env).stdout)
+        self.assertIn("| Tracks | 2, file-set overlap: none |", (self.repo.item_dir(item) / "gates" / "GATE-plan.md").read_text())
+        cp = run(c + ["--gate", "deploy", "--write"], self.root, env, check=False)
+        self.assertEqual(cp.returncode, 1); self.assertIn("does not exist", cp.stderr + cp.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

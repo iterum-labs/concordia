@@ -1,0 +1,108 @@
+schema: 1
+kind: discovery
+prefix: DISC
+branch: "discovery/{id}"
+summary: Brownfield entry. Infers the baseline with evidence and confidence, plans remediation as chores, ends at the baseline gate.
+
+size:
+  default: L
+
+stages:
+  - name: frame
+    agents: [{ role: analyst }]
+    tier: judgment
+    template: 10-frame-discovery.md              # goals, hypotheses with confidence, areas of concern
+    output: 10-frame.md
+    checks: [artifact-schema]
+    # no frame gate: the owner's hypotheses are inputs, not decisions
+
+  - name: design
+    agents:
+      - { role: architect }                      # mode: inferred; every claim has evidence + confidence
+      - { role: security-architect }             # flagged modules; security baseline as found
+      - { role: verifier }                       # spot-checks claims against the code; runs detected capabilities once
+    mode: sequential
+    tier: judgment
+    template: baseline/architecture.md
+    output:
+      - baseline/architecture.md
+      - "baseline/adr/ADR-*.md"                  # status: inferred
+      - baseline/security.md
+      - baseline/conventions.md                  # with the contradictions table filled
+      - baseline/capabilities.yaml               # detected, executed once, failing ones marked
+      - baseline/quality-bar.md                  # current state measured, target proposed
+      - baseline/charter.md                      # from README, docs and the frame; gaps as questions
+    checks: [artifact-schema, every-claim-has-evidence, inferred-adrs-marked, capabilities-executed]
+    stage_review:
+      - { role: design-reviewer }                # low-confidence claims ranked by cost of being wrong
+
+  - name: plan
+    agents: [{ role: planner }]
+    tier: judgment
+    template: baseline/backlog.md
+    output: [30-plan.md, baseline/backlog.md]    # remediation chores ordered by the first red doctor line
+    checks: [artifact-schema, remediation-ordered-by-readiness]
+    gate: baseline                               # the owner confirms or corrects the inferred baseline here
+
+  - name: build
+    agents: [{ role: scaffolder }]               # executes only remediation tasks that need no product change
+    mode: sequential
+    isolation: worktree
+    tier: execution
+    template: 40-build.md
+    output: 40-build.md
+    checks: [artifact-schema, test-guard, no-product-paths]
+    # larger remediation items are spawned as chore items by on_complete; this stage does the small, safe ones
+
+  - name: verify
+    agents: [{ role: verifier }]
+    tier: execution
+    template: 50-verify.md                       # doctor status; suite reliability (run twice); coverage measured
+    output: 50-verify.md
+    checks: [artifact-schema, suite-deterministic]
+    loop_to: build
+
+  - name: review
+    agents: [{ role: code-reviewer }]            # the harness changes only
+    tier: judgment
+    template: 60-review.md
+    output: 60-review.md
+    checks: [artifact-schema]
+    loop_to: build
+    gate: merge
+
+  - name: release
+    tier: execution
+    template: 70-release.md
+    output: 70-release.md
+    checks: [artifact-schema]
+    steps:
+      - { agent: release-manager, action: push }
+      - { agent: release-manager, action: pr }
+      - { agent: release-manager, action: merge }
+      - { agent: release-manager, action: tag, value: "baseline-v1" }
+      # no deploy: discovery ships no behaviour
+
+  - name: learn
+    agents: [{ role: retro-analyst }]
+    tier: judgment
+    template: 80-learn.md
+    output: 80-learn.md
+    checks: [artifact-schema, memories-seeded]
+
+gates:
+  baseline: { packet: baseline, evidence: baseline, when: always, requires: [harness_green] }   # the detected capabilities must execute before the owner is asked
+  merge:    { packet: merge,    evidence: merge, requires: [review_clean, verify_pass] }        # doctor may still be red until chores land
+  budget:   { packet: budget,   evidence: budget, when: engine }
+
+loops:
+  verify_to_build: 2
+  review_to_build: 1
+  gate_reject: 2
+
+budget:
+  source: quality-bar
+
+on_complete:
+  - { action: create_items_from_backlog, kind: chore, filter: remediation }   # one chore item per remaining remediation entry
+  - { action: seed_memories }
