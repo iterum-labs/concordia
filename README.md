@@ -1,4 +1,4 @@
-# Concordia 
+# Concordia
 
 ## 🚀 What is this?
 
@@ -7,9 +7,10 @@ A full stack specialist agent team that runs any kind of software work (feature,
 - 🔌 Installed once as a plugin 
 - 🚥 Gated and owner-in-loop at each gate to decide
 
-==🟡through specialist agents, with the owner deciding at named gates recorded in an append-only ledger, and with
-every rule that matters enforced by a hook rather than a prompt. The design document is the authority; this
-README is the map of the implementation.
+Concordia runs that work through specialist agents, with the owner deciding at named gates recorded in an
+append-only ledger, and with every rule that matters enforced by a hook rather than a prompt. The design document,
+[`docs/design.md`](docs/design.md), is the authority; this README is the map of the implementation, and
+[`CLAUDE.md`](CLAUDE.md) holds the invariants every change to the engine is reviewed against.
 
 ## ⚡️ Quick Start (Install)
 
@@ -30,7 +31,7 @@ Then, in a project in the below order:
 
 ## 🧪 Run the tests
 
-    python3 -m unittest discover -s tests -v          # 36 tests, about 25 s (the two dry runs are ~10 s each)
+    python3 -m unittest discover -s tests -v          # 42 tests, about 25 s (the two dry runs are ~10 s each)
     python3 tests/dryrun.py inception -v              # one dry run, step by step
     python3 tests/dryrun.py discovery --keep /tmp/d   # leave the finished repository behind to inspect
 
@@ -56,7 +57,7 @@ Engine:
     profiles/                    one YAML per kind; README.md is the schema and the validator's rules
     templates/                   work-item artifacts, gate packet + evidence blocks, baseline documents
     hooks/hooks.json             guards: event → matcher → script; two prompt-type rubrics inline
-    hooks/*.py                   ten-line wrappers; all logic is in the engine module
+    hooks/*.py                   thin wrappers; all logic is in the engine module; PreToolUse guards deny on any error
     hooks/rubric/                editable sources of the rubric prompts
     bin/concordia                CLI launcher
     bin/concordia_engine.py      the engine: ledger, derive, gates, conditions, trace matrix, cost, doctor, guards
@@ -123,5 +124,4 @@ These are the assumptions the implementation makes about the host; each is a fiv
 
 ## Not implemented in this version
 
-`upgrade` migrates nothing but the lock (it refuses under pending gates and records the version change); `on_complete` actions are validated but not executed (`concordia complete` is not written); the memory adapter and OpenTelemetry comparison are specified in the design and reserved for the next version. The GitHub workflows reference `OWNER/concordia-engine`, `vars.CONCORDIA_ENGINE_REPO` and the `approvers` file; set those once per organisation.
-# concordia
+`upgrade` migrates nothing but the lock (it refuses under pending gates and records the version change); `on_complete` actions are validated but not executed (`concordia complete` is not written); the memory adapter and OpenTelemetry comparison are specified in the design and reserved for the next version. `CODEOWNERS` and the `approvers` file name the owner's GitHub login (`iterum-labs`); the GitHub workflows still reference `OWNER/concordia-engine` and `vars.CONCORDIA_ENGINE_REPO`, to be set before the GitHub surface is used.
