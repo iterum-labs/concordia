@@ -7,7 +7,7 @@ Nov 16, 2026 · @Novus
 v1 was a feature pipeline that assumed a repo already had conventions, a Makefile, an architecture to read and a `.claude/` folder to run from. v2 separates **what a repository is** from **what changes in it**, so an empty directory and a ten-year-old monolith enter through different doors but run the same pipeline afterwards. Six structural moves follow from that:
 
 1. **The engine leaves the repo.** Agents, skills, hooks, stage profiles, templates (which double as schemas) become one versioned plugin installed once at user (later team) scope. A repo holds only its baseline, its work items and a pinned engine version. `/concordia:init` therefore works on an empty folder.
-2. **A Project Baseline becomes a first-class, human-approved artifact set.** Charter, architecture and ADR log, security baseline, conventions, quality bar, capability contract, backlog. Greenfield *authors* it (Inception); an existing repo *infers* it with evidence (Discovery). Both end at the same baseline gate. Every later stage reads the baseline instead of guessing.
+2. **A Project Baseline becomes a first-class, user-approved artifact set.** Charter, architecture and ADR log, security baseline, conventions, quality bar, capability contract, backlog. Greenfield *authors* it (Inception); an existing repo *infers* it with evidence (Discovery). Both end at the same baseline gate. Every later stage reads the baseline instead of guessing.
 3. **Stages are a vocabulary, not a fixed list.** Eight stage names (`frame, design, plan, build, verify, review, release, learn`) mean something specific per work kind, and a **profile** per kind says which stages and gates are mandatory. Feature, bugfix, refactor, spike, hotfix, chore, inception and discovery are profiles, not special cases in a prompt.
 4. **Gates are named and dual-surface.** `frame, design, plan, merge, deploy, baseline, decision` replace G1–G5. Each decision is an append-only ledger event that can be written from the terminal (`/concordia:gate`) or from a GitHub PR review; the engine does not care which. One draft PR per work item carries the packets from day one.
 5. **Readiness is checked, not assumed.** `/concordia:doctor` runs the capability contract for real and refuses to start work the repo cannot support. On an empty repo only `inception` is allowed; on a repo without an approved baseline only `discovery`. Fail closed, by construction.
@@ -23,10 +23,10 @@ The engine runs both the entry paths and the work-item pipeline; the baseline is
 
 ## Design principles
 
-1. **Baseline before change.** No work item starts until the repo has a human-approved baseline and a green readiness check. The pipeline's first job on any repo, new or old, is to establish the ground it will stand on.
+1. **Baseline before change.** No work item starts until the repo has a user-approved baseline and a green readiness check. The pipeline's first job on any repo, new or old, is to establish the ground it will stand on.
 2. **Same pipeline, different doors.** Greenfield and brownfield differ only in how the baseline comes to exist. After the baseline gate, the engine cannot tell them apart and must not try to.
 3. **Profiles, not branches in prompts.** Behaviour that varies by kind of work is data (a profile file), read by both the lead and the enforcing hooks. The lead's prompt never contains an `if kind == bugfix`.
-4. **Agents do not ship.** Humans decide; CI executes. Merge to a protected branch and production deployment are performed by workflows reacting to ledger events, not by any agent process.
+4. **Agents do not ship.** users decide; CI executes. Merge to a protected branch and production deployment are performed by workflows reacting to ledger events, not by any agent process.
 5. **Evidence over assertion.** A gate packet's numbers (criteria covered, tests passing, coverage delta, findings open) are computed by the engine from artifacts and command output, never typed by the agent that did the work.
 6. **One source of truth per concern.** Stack commands live only in `capabilities.yaml`; architecture only in the baseline; progress only in the ledger. Everything else is derived and regenerable.
 7. **Fail closed, degrade loudly.** A missing baseline, a failing capability, a mismatched engine version or an unparseable artifact stops the pipeline with a reason. Nothing falls back to "proceed anyway".
@@ -197,7 +197,7 @@ One JSON object per line, append-only and hash-chained (each line carries prev a
 | `item.created` | `/concordia:start` | kind, size, ask hash, engine version |
 | `stage.entered` / `stage.exited` | lead | stage, agent, artifact path + hash, duration |
 | `gate.requested` | lead | gate, packet path + hash, evidence summary |
-| `gate.decided` | **human only** | gate, decision (`approve` / `approve-with-changes` / `reject`), note, `surface: terminal\|github`, `ref` (session id or PR review id), packet hash it answers |
+| `gate.decided` | **user only** | gate, decision (`approve` / `approve-with-changes` / `reject`), note, `surface: terminal\|github`, `ref` (session id or PR review id), packet hash it answers |
 | `loop.started` | lead | stage looped to, reason, count |
 | `escalation.raised` | lead or hook | why the pipeline stopped |
 | `action.requested` | lead (headless only) | `push` / `merge` / `deploy-staging` / `deploy-prod`, for the workflow to execute |
@@ -402,7 +402,7 @@ Six layers, each holding invariants the layer below cannot. A rule is placed at 
 | **L1 tool allowlists** | agent frontmatter (engine) | What a role can do at all | Judging roles have no `Edit`/`Write`; only the lead has `Agent`; no role but the lead has Task tools |
 | **L2 plugin hooks** | `hooks/hooks.json` (engine), matched on tool and on `concordia:<role>` | Deterministic rules that travel with the engine | `gate-guard` (PreToolUse Agent): role allowed in current stage, previous gate approved, readiness green for build stages · `path-guard` (PreToolUse Edit/Write/Read): role may only touch its allowed path classes from `capabilities.paths`; a track's implementer may only touch its declared files; protected paths denied for all · `git-guard` (PreToolUse Bash): no push to protected branches, no force, no `--no-verify`, no `ci_only` capability, no raw stack commands when a capability exists · `ledger-guard` (PreToolUse Bash, implemented inside git-guard): no `gate.decided` or `action.executed` from agents; no writes to `ledger.jsonl` except via `concordia ledger append` · `artifact-guard` (SubagentStop per role): artifact parses against its schema, ids resolve, required tables non-empty · `test-guard` (SubagentStop implementer/scaffolder/test-engineer): `test-changed` then `lint` green in the worktree or exit 2 with the failures · `task-guard` (TaskCompleted): the task's declared test passes · budget-guard (PreToolUse Agent, beside gate-guard): spend to date plus the stage's expected cost stays within the budget, else the budget gate · `rubric` (SubagentStop, `prompt` type on a cheap model): a second, semantic check of frame and plan artifacts against a short rubric; advisory unless the profile marks it blocking |
 | **L3 repo permission rules** | `.claude/settings.json` written by `/concordia:init`, audited by `doctor` | Rules that must survive even if the plugin is disabled | `deny`: push to protected branches, force push, `--no-verify`, `Edit/Write(.claude/**)`, `Edit/Write(**/ledger.jsonl)`, `Read(.env*)`, secrets paths · `ask`: `git push *`, `gh pr merge *`, `gh release *` · `allow`: `concordia cap run <non-ci_only>`, `concordia ledger append`, `concordia profile get`, read-only git. Deny rules apply in every permission mode including bypass |
-| **L4 GitHub** | repository settings, `CODEOWNERS`, workflows | Nothing lands on `main` or in production without a human and green checks | Branch protection: required CI check (runs `test`, `lint`, `audit` via the same `concordia cap run`), one required review, no self-approval, linear history · `CODEOWNERS`: `.claude/**`, `docs/concordia/baseline/**`, `.github/workflows/**` require your review · Workflows accept `action.requested` only from a branch whose ledger carries the matching approved gate |
+| **L4 GitHub** | repository settings, `CODEOWNERS`, workflows | Nothing lands on `main` or in production without a user and green checks | Branch protection: required CI check (runs `test`, `lint`, `audit` via the same `concordia cap run`), one required review, no self-approval, linear history · `CODEOWNERS`: `.claude/**`, `docs/concordia/baseline/**`, `.github/workflows/**` require your review · Workflows accept `action.requested` only from a branch whose ledger carries the matching approved gate |
 | **L5 credentials** | CI secrets, environment protection rules | Production is unreachable from any agent process | `deploy-prod` and `rollback` run only in a workflow bound to a protected GitHub environment that requires a reviewer; staging deploy likewise, with you as the sole reviewer removed if you want it automatic; no deploy token exists on a developer machine |
 
 **Three invariants worth stating on their own**
@@ -411,7 +411,7 @@ Six layers, each holding invariants the layer below cannot. A rule is placed at 
 - *Numbers in packets are computed, not claimed.* `concordia trace matrix`, test and coverage output, and finding counts are produced by `bin/concordia` from files and command results; the packet template references them as includes the agent cannot overwrite.
 - *The pipeline cannot start what the repo cannot support.* `doctor` is consulted by `gate-guard` before any build-stage spawn; the capability stubs in a new repo exit non-zero on purpose until Inception replaces them.
 
-**Deliberate omissions.** No LLM-based gate replaces a human one; the `rubric` hook raises quality of artifacts, it never approves. No hook runs the full test suite on every edit; `test-changed` in the loop, full suite on `SubagentStop` and in CI. No agent gets `bypassPermissions` anywhere in this design.
+**Deliberate omissions.** No LLM-based gate replaces a user one; the `rubric` hook raises quality of artifacts, it never approves. No hook runs the full test suite on every edit; `test-changed` in the loop, full suite on `SubagentStop` and in CI. No agent gets `bypassPermissions` anywhere in this design.
 
 ## Cost accounting per stage
 
@@ -455,7 +455,7 @@ Three tiers, each with its own owner and a promotion path into the tier above. T
 
 ### Integrating the `agent-memory` server
 
-**Fit.** It fills the one gap Claude Code's built-in memory leaves in a multi-repo engine: typed, searchable, cross-project episodic memory (`search` with `project="*"`), open feedback that persists until something resolves it, and checkpoints tied to commit SHAs. It does not replace the baseline (not human-approved, not in the repo) or the ledger (not the record of stages and gates), and the engine must not depend on it: `doctor` detects the `memory` MCP server and enables the adapter; absent, every stage runs unchanged and produces identical ledger events.
+**Fit.** It fills the one gap Claude Code's built-in memory leaves in a multi-repo engine: typed, searchable, cross-project episodic memory (`search` with `project="*"`), open feedback that persists until something resolves it, and checkpoints tied to commit SHAs. It does not replace the baseline (not user-approved, not in the repo) or the ledger (not the record of stages and gates), and the engine must not depend on it: `doctor` detects the `memory` MCP server and enables the adapter; absent, every stage runs unchanged and produces identical ledger events.
 
 **Rules the adapter enforces**
 
@@ -579,7 +579,7 @@ Five assumptions about the host are listed in the engine README under *Things to
 - Bash+jq versus Python for `bin/concordia` (decided in v0.1.0: Python 3 with PyYAML).
 - GitHub App versus personal token for the workflows that append ledger events and dispatch resumes.
 - The approver list source for PR-review gates (`CODEOWNERS`, a file in the baseline, or GitHub environment reviewers).
-- Whether staging deploys require a human (environment reviewer) or run automatically on the merge gate.
+- Whether staging deploys require a user (environment reviewer) or run automatically on the merge gate.
 - Default model tiers in `engine.yaml` and whether `fable` is available on your plan.
 
 ### Definition of done for the scaffold
@@ -600,7 +600,7 @@ v0.2 closes every gap between the v0.1 engine and the team's SDLC framework (its
 **What closing a gap means.** The framework includes work no agent should do: user research, user acceptance testing, on-call. A gap is closed when the task has one of three homes:
 
 1. **An agent does it.**
-2. **A named human role does it**, and the result is recorded in a templated artifact that the engine checks and a gate shows.
+2. **A named user role does it**, and the result is recorded in a templated artifact that the engine checks and a gate shows.
 3. **A tool does it**, called through a capability, so the engine stays free of any particular stack.
 
 Every task also gets its RACI owner and a row in some gate's evidence. Nothing in the framework is left silently absent.
@@ -641,11 +641,11 @@ v0.1 already fixes recurring lessons at the source. Workstream B adds the rest o
 
 ### C · Operations, incidents and runbooks
 
-v0.1 stops at a health check five minutes after deploy. Workstream C gives operations a baseline document, makes incidents and postmortems first-class, and keeps runbooks current. On-call itself stays human; Concordia records it and learns from it.
+v0.1 stops at a health check five minutes after deploy. Workstream C gives operations a baseline document, makes incidents and postmortems first-class, and keeps runbooks current. On-call itself stays user; Concordia records it and learns from it.
 
 | Id | Item | What to build | Done when | Needs |
 | --- | --- | --- | --- | --- |
-| C1 | Blameless postmortems | New kind `incident` for incidents not tied to a change in flight: its frame is the incident record, its retro is the postmortem, it has no build. A hotfix's follow-up bugfix item writes one too. Template `85-postmortem.md`: timeline (ledger plus human input), impact, detection, root cause, contributing factors, what helped, what got in the way, actions with owners, which go to the backlog. A blameless rubric checks that no person is named as a cause and every factor is a system or a process. | A hotfix follow-up cannot complete without a postmortem; its actions appear in the backlog with owners. | `complete`, B1 |
+| C1 | Blameless postmortems | New kind `incident` for incidents not tied to a change in flight: its frame is the incident record, its retro is the postmortem, it has no build. A hotfix's follow-up bugfix item writes one too. Template `85-postmortem.md`: timeline (ledger plus user input), impact, detection, root cause, contributing factors, what helped, what got in the way, actions with owners, which go to the backlog. A blameless rubric checks that no person is named as a cause and every factor is a system or a process. | A hotfix follow-up cannot complete without a postmortem; its actions appear in the backlog with owners. | `complete`, B1 |
 | C2 | Runbooks and playbooks | `docs/concordia/runbooks/` with a template (symptom, diagnosis, mitigation, rollback, escalation, last verified) and a `runbook` proposal class. Release requires a runbook update when a change adds an alert, a migration or a new failure mode; postmortem actions can target runbooks. | Deploy evidence links the rollback runbook; `doctor` lists runbooks past their verification period. | B1 |
 | C3 | Operations baseline | `baseline/operations.md`: SLIs and SLOs, error-budget policy, alerts and dashboards (as paths to their config), incident severity scale, on-call reference, monitoring tool. Authored at inception, inferred at discovery. The design delta gains an "Operability" section (metrics, logs, alerts, SLO impact), required by a new `changes_runtime` condition (a new endpoint, job or dependency). | Design evidence shows Operability; `doctor` requires the file when production is defined. | — |
 | C4 | Observability checks and post-deploy watch | Capabilities `observability-check` (alert rules and dashboards validate) and `slo-status`. Post-deploy watches service levels for a configured window instead of one health check; the rollback trigger is recorded. | Deploy and post-deploy evidence show SLO status. | C3 |
@@ -669,10 +669,10 @@ v0.1 tests at unit, integration and end-to-end level, scans dependencies and sec
 
 | Id | Item | What to build | Done when | Needs |
 | --- | --- | --- | --- | --- |
-| E1 | Security testing | Capabilities `sast` (required when flagged modules change) and `dast` (CI-only, against staging, before the deploy gate for flagged changes). Container scanning joins `audit` when the repo builds images. Pen tests are recorded as a human artifact at the frequency the quality bar sets. | The deploy gate for a flagged change refuses without a DAST result. | — |
+| E1 | Security testing | Capabilities `sast` (required when flagged modules change) and `dast` (CI-only, against staging, before the deploy gate for flagged changes). Container scanning joins `audit` when the repo builds images. Pen tests are recorded as a user artifact at the frequency the quality bar sets. | The deploy gate for a flagged change refuses without a DAST result. | — |
 | E2 | Performance and load testing | A `load` capability against staging. Non-functional requirements with throughput or latency targets add a load-test step before the deploy gate; the evidence compares results with the budgets. | A change with a latency target cannot reach deploy without a load result. | — |
 | E3 | User acceptance testing | For user-facing items, a UAT step after the staging smoke and a `uat` gate (Product Manager accountable, Product Owner responsible). The packet carries a UAT script generated from the acceptance criteria, plus the staging URL. Defects found become bugfix items. | The deploy gate cannot be requested before UAT is approved. | A2 |
-| E4 | Exploratory testing and release test plan | Optional template `55-exploratory.md` for a human exploratory session on user-facing items. When several items ship together (F2), a release test plan assembled from their test strategies. | Exploratory findings appear in the verify evidence. | F2 |
+| E4 | Exploratory testing and release test plan | Optional template `55-exploratory.md` for a user exploratory session on user-facing items. When several items ship together (F2), a release test plan assembled from their test strategies. | Exploratory findings appear in the verify evidence. | F2 |
 | E5 | Coverage before and after | Merge evidence also measures coverage at the merge base (cached) instead of reporting "before: unknown". | Both numbers render in the merge packet. | — |
 
 ### F · CI, release and communication
@@ -790,7 +790,7 @@ Nine decisions shape the items named in the last column. Each has a recommended 
 | --- | --- | --- | --- | --- |
 | Q1 | Release per item, or bundle several items into one release? | Per item only · per item by default with bundled releases as an option · always bundled | Per item by default; bundled releases opt-in per repository | F2, E4, G4 |
 | Q2 | Where does intake come from, and where do notifications go? | GitHub Issues and a generic webhook · Jira or Linear through a capability · email | GitHub Issues, and a generic JSON webhook that Slack and Teams accept; other trackers through the capability contract | C7, F3 |
-| Q3 | Should a `ux-designer` agent draft wireframes, or does UX stay entirely human? | No agent · optional agent for low-fidelity drafts | Optional agent, off by default; the UX Designer's sign-off is always required when `touches_ui` | D2 |
+| Q3 | Should a `ux-designer` agent draft wireframes, or does UX stay entirely user? | No agent · optional agent for low-fidelity drafts | Optional agent, off by default; the UX Designer's sign-off is always required when `touches_ui` | D2 |
 | Q4 | Does a decision typed in the terminal count for a role-restricted gate? | Accept the asserted identity · require the GitHub surface · verify the authenticated `gh` login | Verify the `gh` login and accept the decision only if that login holds the role; otherwise point to the PR | A2, A3 |
 | Q5 | Which kinds get a post-implementation review, and after how long? | Features only · features and refactors with metric targets · set per item | Features by default, after four weeks; overridable at the frame gate | B5 |
 | Q6 | Are sign-offs blocking or advisory? | All blocking · blocking only where the framework gives that role R or A for the activity · all advisory | Blocking for QA at merge, Security on flagged changes, SRE at deploy, UX when `touches_ui`, DevOps when `touches_infra`; advisory elsewhere | A3 |
