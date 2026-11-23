@@ -56,6 +56,7 @@ memory:                              # the optional agent-memory server (design:
   min_cli_version: "0.3.0"           # `agent-memory apply`, items, named checkpoints, bulk resolve
   briefing_skip_roles: [verifier, code-reviewer, security-reviewer, design-reviewer]   # init → AGENT_MEMORY_BRIEFING_SKIP
   briefing_tokens: { implementer: 600, test-engineer: 600, scaffolder: 600, "*": 2000 }  # init → AGENT_MEMORY_BRIEFING_TOKENS
+  item_file: docs/concordia/.current          # init → AGENT_MEMORY_ITEM_FILE: the item when the branch names none
   checkpoint_on_stage_exit: true     # `<ID>:<stage>:exit`, plus `<ID>:<stage>:enter` as the restore point for a re-run
   feedback_from: [verify, review]    # failing criteria and open findings become feedback; passes and closures resolve it
   feedback_severities: [blocker, major]

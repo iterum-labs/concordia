@@ -679,6 +679,8 @@ def memory_settings_env(engine: Engine, existing: dict) -> dict:
     tokens = cfg.get("briefing_tokens") or {}
     if tokens and "AGENT_MEMORY_BRIEFING_TOKENS" not in env:
         env["AGENT_MEMORY_BRIEFING_TOKENS"] = ",".join(f"{r if r == '*' else 'concordia:' + r}={n}" for r, n in tokens.items())
+    if cfg.get("item_file") and "AGENT_MEMORY_ITEM_FILE" not in env:
+        env["AGENT_MEMORY_ITEM_FILE"] = cfg["item_file"]
     return env
 
 

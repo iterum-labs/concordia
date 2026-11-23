@@ -901,6 +901,7 @@ class TestMemoryAdapter(RepoCase):
         skip = s["env"]["AGENT_MEMORY_BRIEFING_SKIP"].split(",")
         self.assertEqual(set(skip), {f"concordia:{r}" for r in ce.JUDGING_ROLES})
         self.assertIn("concordia:implementer=600", s["env"]["AGENT_MEMORY_BRIEFING_TOKENS"])
+        self.assertEqual(s["env"]["AGENT_MEMORY_ITEM_FILE"], "docs/concordia/.current")   # agent-memory assumes no file
         self.assertIn("mcp__memory__rollback", s["permissions"]["deny"])
         s["env"] = {"AGENT_MEMORY_BRIEFING_SKIP": "my-reviewer", "AGENT_MEMORY_BRIEFING_TOKENS": "*=500"}
         (self.root / ".claude" / "settings.json").write_text(json.dumps(s))
