@@ -1,0 +1,45 @@
+{
+  "permissions": {
+    "deny": [
+      "Bash(git push --force*)",
+      "Bash(git push -f *)",
+      "Bash(git commit --no-verify*)",
+      "Bash(git reset --hard*)",
+      "Edit(.claude/**)",
+      "Write(.claude/**)",
+      "Edit(**/ledger.jsonl)",
+      "Write(**/ledger.jsonl)",
+      "Edit(**/state.json)",
+      "Write(**/state.json)",
+      "Edit(docs/concordia/engine.lock)",
+      "Write(docs/concordia/engine.lock)",
+      "Read(./.env*)",
+      "Read(**/secrets/**)"
+    ],
+    "ask": [
+      "Bash(git push *)",
+      "Bash(gh pr merge *)",
+      "Bash(gh release *)",
+      "Bash(gh pr create *)"
+    ],
+    "allow": [
+      "Bash(concordia cap run *)",
+      "Bash(concordia ledger append *)",
+      "Bash(concordia ledger derive *)",
+      "Bash(concordia ledger request *)",
+      "Bash(concordia profile *)",
+      "Bash(concordia trace *)",
+      "Bash(concordia cost *)",
+      "Bash(concordia artifact *)",
+      "Bash(concordia hash *)",
+      "Bash(git status *)",
+      "Bash(git diff *)",
+      "Bash(git log *)",
+      "Bash(git show *)",
+      "Bash(git add *)",
+      "Bash(git commit *)",
+      "Bash(git checkout -b *)",
+      "Bash(git worktree *)"
+    ]
+  }
+}

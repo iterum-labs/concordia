@@ -1,0 +1,9 @@
+[project]
+name = "billing"
+version = "0.4.2"
+description = "Invoices with EU VAT"
+requires-python = ">=3.10"
+dependencies = []
+
+[tool.setuptools.packages.find]
+where = ["src"]

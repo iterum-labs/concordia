@@ -1,0 +1,112 @@
+schema: 1
+kind: bugfix
+prefix: BUG
+branch: "bugfix/{id}"
+summary: Reproduce first; a failing regression test before any fix; design only when the cause crosses a boundary.
+
+size:
+  default: auto
+  compute:
+    L: { any: [data_change, contract_change] }
+    M: { any: [crosses_modules, touches_flagged, severity_s1] }
+
+stages:
+  - name: frame
+    agents: [{ role: analyst }]
+    tier: judgment
+    template: 10-frame-bugfix.md
+    output: 10-frame.md
+    checks: [artifact-schema, rubric]
+    gate: frame                                  # "approve the reproduction and the fix plan"
+
+  - name: design
+    when: { any: [crosses_modules, touches_flagged, data_change, severity_s1] }   # otherwise the stage is skipped entirely
+    agents:
+      - { role: architect }
+      - { role: security-architect, when: { any: [touches_flagged] } }
+    tier: judgment
+    template: 20-design-delta.md
+    output: 20-design.md
+    checks: [artifact-schema]
+    gate: design
+
+  - name: plan
+    agents: [{ role: planner }]
+    tier: judgment
+    template: 30-plan.md
+    output: 30-plan.md
+    checks: [artifact-schema, trace-coverage, first-task-is-regression-test]
+    # no plan gate: the fix plan was approved with the frame; a design gate exists when design ran
+
+  - name: build
+    agents:
+      - { role: test-engineer }                  # T-1: the regression test, red
+      - { role: implementer }
+    mode: per_track
+    isolation: worktree
+    tier: execution
+    template: 40-build.md
+    output: 40-build.md
+    checks: [artifact-schema, test-guard, task-guard, track-boundary]
+
+  - name: verify
+    agents: [{ role: verifier }]
+    tier: execution
+    template: 50-verify.md
+    output: 50-verify.md
+    checks: [artifact-schema]
+    loop_to: build
+
+  - name: review
+    agents:
+      - { role: code-reviewer }
+      - { role: security-reviewer }
+    mode: parallel
+    tier: judgment
+    template: 60-review.md
+    output: 60-review.md
+    checks: [artifact-schema]
+    loop_to: build
+    gate: merge
+
+  - name: release
+    tier: execution
+    template: 70-release.md
+    output: 70-release.md
+    checks: [artifact-schema]
+    steps:
+      - { agent: docs-writer,     action: docs,           when: { any: [contract_change] } }
+      - { agent: release-manager, action: version }      # patch unless a contract changed
+      - { agent: release-manager, action: push }
+      - { agent: release-manager, action: pr }
+      - { agent: release-manager, action: merge }
+      - { agent: release-manager, action: deploy-staging, when: { any: [staging_defined] } }
+      - { agent: verifier,        action: smoke,          when: { any: [staging_defined] } }
+      - { gate: deploy }
+      - { agent: release-manager, action: deploy-prod }
+      - { agent: release-manager, action: post-deploy }
+
+  - name: learn
+    agents: [{ role: retro-analyst }]
+    tier: judgment
+    template: 80-learn.md
+    output: 80-learn.md
+    checks: [artifact-schema, which-stage-should-have-caught-it]
+
+gates:
+  frame:    { packet: frame-bugfix, evidence: frame }
+  design:   { packet: design, evidence: design, when: { any: [crosses_modules, touches_flagged, data_change, severity_s1] } }
+  merge:    { packet: merge,  evidence: merge,  requires: [review_clean, verify_pass, doctor_green] }
+  deploy:   { packet: deploy, evidence: deploy, when: { any: [production_defined] }, requires: [staging_smoke_pass] }
+  baseline: { packet: baseline, evidence: baseline, when: { any: [proposals_exist] }, after: review }
+  budget:   { packet: budget, evidence: budget, when: engine }
+
+loops:
+  verify_to_build: 3
+  review_to_build: 2
+  gate_reject: 2
+
+budget:
+  source: quality-bar
+
+on_complete: []

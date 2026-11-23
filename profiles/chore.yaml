@@ -1,0 +1,90 @@
+schema: 1
+kind: chore
+prefix: CHORE
+branch: "chore/{id}"
+summary: Harness, tooling or configuration work with no product behaviour change; the vehicle for Discovery remediation and for engine-side retro proposals.
+
+size:
+  default: S
+  compute:
+    M: { any: [touches_flagged, crosses_modules] }
+
+stages:
+  - name: frame
+    agents: [{ role: analyst }]
+    tier: cheap
+    template: 10-frame-chore.md                  # what changes, why, which doctor line or convention it serves; ACs are checks
+    output: 10-frame.md
+    checks: [artifact-schema, no-product-behaviour]
+    gate: frame
+
+  - name: plan
+    agents: [{ role: planner }]
+    tier: cheap
+    template: 30-plan.md
+    output: 30-plan.md
+    checks: [artifact-schema, trace-coverage]
+    # the frame gate covers the plan for a chore
+
+  - name: build
+    agents: [{ role: scaffolder }]               # the only kind outside inception/discovery where scaffolder builds
+    mode: sequential
+    isolation: worktree
+    tier: execution
+    template: 40-build.md
+    output: 40-build.md
+    checks: [artifact-schema, test-guard, task-guard, no-product-paths]
+
+  - name: verify
+    agents: [{ role: verifier }]
+    tier: execution
+    template: 50-verify.md                       # doctor line green; suite unchanged; CI run id
+    output: 50-verify.md
+    checks: [artifact-schema]
+    loop_to: build
+
+  - name: review
+    agents:
+      - { role: code-reviewer }
+      - { role: security-reviewer, when: { any: [touches_flagged] } }   # CI and secrets changes are flagged by default
+    mode: parallel
+    tier: judgment
+    template: 60-review.md
+    output: 60-review.md
+    checks: [artifact-schema]
+    loop_to: build
+    gate: merge
+
+  - name: release
+    tier: execution
+    template: 70-release.md
+    output: 70-release.md
+    checks: [artifact-schema]
+    steps:
+      - { agent: release-manager, action: push }
+      - { agent: release-manager, action: pr }
+      - { agent: release-manager, action: merge }
+      # no version, no deploy: a chore does not ship behaviour
+
+  - name: learn
+    agents: [{ role: retro-analyst }]
+    tier: cheap
+    template: 80-learn.md
+    output: 80-learn.md
+    checks: [artifact-schema]
+
+gates:
+  frame:    { packet: frame-chore, evidence: frame }
+  merge:    { packet: merge,       evidence: merge, requires: [review_clean, verify_pass] }   # doctor may still be red: that is often what the chore fixes
+  baseline: { packet: baseline,    evidence: baseline, when: { any: [proposals_exist] }, after: review }
+  budget:   { packet: budget,      evidence: budget, when: engine }
+
+loops:
+  verify_to_build: 2
+  review_to_build: 1
+  gate_reject: 1
+
+budget:
+  source: quality-bar
+
+on_complete: []

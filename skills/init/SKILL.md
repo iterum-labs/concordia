@@ -1,0 +1,35 @@
+---
+name: init
+description: Prepare a repository for Concordia. Writes the repo template (settings fragment, docs/concordia skeleton, fail-closed capabilities, workflows, CODEOWNERS, CLAUDE.md snippet), pins the engine version, commits, and runs doctor. Idempotent. owner-invoked only.
+argument-hint: "[--remote <owner/repo>] [--no-commit]"
+disable-model-invocation: true
+allowed-tools: Bash(concordia init *), Bash(concordia doctor *), Bash(git status *), Bash(git add *), Bash(git commit *), Bash(gh repo view *), Read
+---
+# /concordia:init
+
+You are preparing this repository for the engine. Arguments: `$ARGUMENTS`.
+
+## Preconditions you check first
+1. This is a git repository (`git status`). If not, stop: *"Run `git init` first; Concordia needs a repository to pin and a remote to key memories by."*
+2. A GitHub remote exists (`gh repo view`). If not and `--remote` was given, tell the owner the exact `gh repo create` command to run themselves; do not create repositories. The remote must exist **before** the first memory or work item, because the memory server keys everything by it.
+3. The working tree is clean, or the owner has said in this message that dirty is fine. Never stash or discard.
+
+## What you run
+`concordia init $ARGUMENTS`. It writes, without overwriting a file that already differs from the template unless `--force`:
+- `.claude/settings.json` fragment: the engine's `deny` and `ask` rules merged into any existing file (report what was merged).
+- `docs/concordia/` skeleton: `baseline/` templates, `work/`, `proposals/`, `_templates` pointer, `.current` absent.
+- `docs/concordia/baseline/capabilities.yaml` with every command as a fail-closed stub (`exit 1 "not configured"`).
+- `.github/workflows/ci.yml`, `concordia-gates.yml`, `concordia-resume.yml`; `CODEOWNERS` lines; `CLAUDE.md` snippet appended if absent.
+- `docs/concordia/engine.lock` with the plugin version and the checksum of profiles and schemas.
+
+## Then
+1. Show the owner the list of files written, merged and skipped.
+2. Unless `--no-commit`: `git add` exactly those files and commit `chore(concordia): initialise engine <version>`. Never push.
+3. Run `concordia doctor` and show the result. On a new repo expect red with **allowed kinds: inception**; on an existing repo, **discovery**. Explain the first red line in one sentence and what resolves it (usually: run the entry kind).
+4. Say the next command: `/concordia:start inception INC-1 "<charter in one paragraph>"` or `/concordia:start discovery DISC-1 "<what you know and worry about>"`.
+
+## Idempotency
+Running again on an initialised repo changes nothing and says so, except: an engine upgrade is **not** done here (`/concordia:upgrade`), and a drifted settings fragment is reported, not rewritten, because the owner may have changed it deliberately.
+
+## Never
+Create or modify the remote; push; rewrite a file the owner changed; run anything but the commands allowed above.

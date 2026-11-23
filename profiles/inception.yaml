@@ -1,0 +1,123 @@
+schema: 1
+kind: inception
+prefix: INC
+branch: "inception/{id}"
+summary: Greenfield entry. Authors the baseline, scaffolds the repository, builds the walking skeleton, ends at the baseline gate and v0.1.0.
+
+size:
+  default: L
+
+stages:
+  - name: frame
+    agents: [{ role: analyst }]
+    tier: judgment
+    template: 10-frame-inception.md              # becomes baseline/charter.md at the baseline gate
+    output: 10-frame.md
+    checks: [artifact-schema, rubric, horizon-has-v0-1, approver-named]
+    gate: frame
+
+  - name: design
+    agents:
+      - { role: architect }                      # mode: authored
+      - { role: security-architect }             # always: the security baseline
+    mode: sequential
+    tier: judgment
+    template: baseline/architecture.md
+    output:
+      - baseline/architecture.md
+      - "baseline/adr/ADR-*.md"
+      - baseline/security.md
+      - baseline/capabilities.yaml               # real commands for the chosen stack; still stubs until build
+      - baseline/conventions.md
+      - baseline/quality-bar.md
+    checks: [artifact-schema, module-map-mirrors-capabilities, every-stack-choice-has-adr]
+    stage_review:
+      - { role: design-reviewer }                # always, before the owner sees it
+    gate: design
+
+  - name: plan
+    agents: [{ role: planner }]
+    tier: judgment
+    template: baseline/backlog.md
+    output: [30-plan.md, baseline/backlog.md]    # 30-plan: scaffold tasks + skeleton tasks; backlog: features after
+    checks: [artifact-schema, walking-skeleton-first, scaffold-tasks-ordered-by-doctor]
+    gate: plan
+
+  - name: build
+    agents:
+      - { role: scaffolder }                     # repo skeleton; capabilities made real; doctor green
+      - { role: test-engineer }                  # walking skeleton tests
+      - { role: implementer }                    # walking skeleton slice
+    mode: sequential
+    isolation: worktree
+    tier: execution
+    template: 40-build.md
+    output: 40-build.md
+    checks: [artifact-schema, doctor-green-before-skeleton, test-guard, task-guard]
+
+  - name: verify
+    agents: [{ role: verifier }]
+    tier: execution
+    template: 50-verify.md                       # doctor green; skeleton criteria; staging deploy + smoke
+    output: 50-verify.md
+    checks: [artifact-schema, doctor-green]
+    loop_to: build
+
+  - name: review
+    agents:
+      - { role: design-reviewer }                # architecture as built vs as designed
+      - { role: security-architect }            # security baseline as built
+      - { role: code-reviewer }                  # the skeleton code
+    mode: parallel
+    tier: judgment
+    template: 60-review.md
+    output: 60-review.md
+    checks: [artifact-schema]
+    loop_to: build
+    gate: merge                                  # the scaffold PR
+
+  - name: release
+    tier: execution
+    template: 70-release.md
+    output: 70-release.md
+    checks: [artifact-schema]
+    steps:
+      - { agent: docs-writer,     action: docs }              # README with one-step setup
+      - { agent: release-manager, action: version, value: "0.1.0" }
+      - { agent: release-manager, action: push }
+      - { agent: release-manager, action: pr }
+      - { gate: baseline }                                    # charter, architecture, ADRs, conventions, quality bar, capabilities become canonical…
+      - { agent: release-manager, action: merge }             # …and only then land on main
+      - { agent: release-manager, action: deploy-staging, when: { any: [staging_defined] } }
+      - { agent: verifier,        action: smoke,          when: { any: [staging_defined] } }
+      - { gate: deploy, when: { any: [production_defined] } }
+      - { agent: release-manager, action: deploy-prod,    when: { any: [production_defined] } }
+      - { agent: release-manager, action: tag, value: "v0.1.0" }
+
+  - name: learn
+    agents: [{ role: retro-analyst }]
+    tier: judgment
+    template: 80-learn.md
+    output: 80-learn.md
+    checks: [artifact-schema, memories-seeded]
+
+gates:
+  frame:    { packet: frame-inception, evidence: frame }
+  design:   { packet: design-system,   evidence: design }
+  plan:     { packet: plan,            evidence: plan }
+  merge:    { packet: merge,           evidence: merge,    requires: [review_clean, verify_pass, harness_green] }   # doctor cannot be fully green before the baseline gate
+  baseline: { packet: baseline,        evidence: baseline, when: always, requires: [harness_green] }
+  deploy:   { packet: deploy,          evidence: deploy,   when: { any: [production_defined] }, requires: [staging_smoke_pass] }
+  budget:   { packet: budget,          evidence: budget,   when: engine }
+
+loops:
+  verify_to_build: 3
+  review_to_build: 2
+  gate_reject: 2
+
+budget:
+  source: quality-bar
+
+on_complete:
+  - { action: promote_frame_to_charter }         # 10-frame.md → baseline/charter.md with the gate reference
+  - { action: seed_memories }                    # role notes from 80-learn.md promotions

@@ -1,0 +1,80 @@
+{
+  "description": "Concordia guards. Every command delegates to bin/concordia_engine.py; matchers on SubagentStop are agent types with or without the plugin prefix.",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Agent",
+        "hooks": [
+          { "type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/gate-guard.py\"", "timeout": 20, "onFailure": "block" },
+          { "type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/budget-guard.py\"", "timeout": 20, "onFailure": "block" }
+        ]
+      },
+      {
+        "matcher": "Bash",
+        "hooks": [
+          { "type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/git-guard.py\"", "timeout": 10, "onFailure": "block" }
+        ]
+      },
+      {
+        "matcher": "Edit|Write|Read|NotebookEdit",
+        "hooks": [
+          { "type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/path-guard.py\"", "timeout": 10, "onFailure": "block" }
+        ]
+      }
+    ],
+    "SubagentStop": [
+      {
+        "matcher": "^(concordia:)?(analyst|architect|security-architect|planner|verifier|code-reviewer|security-reviewer|design-reviewer|docs-writer|release-manager|retro-analyst|scaffolder|implementer|test-engineer)$",
+        "hooks": [
+          { "type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/artifact-guard.py\"", "timeout": 60 }
+        ]
+      },
+      {
+        "matcher": "^(concordia:)?(implementer|scaffolder|test-engineer)$",
+        "hooks": [
+          { "type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/test-guard.py\"", "timeout": 900 }
+        ]
+      },
+      {
+        "matcher": "^(concordia:)?(analyst)$",
+        "hooks": [
+          {
+            "type": "prompt",
+            "timeout": 60,
+            "prompt": "You are a reviewer of a Concordia frame artifact (10-frame.md in docs/concordia/work/<current item>/). Read it and answer with JSON {\"ok\": true|false, \"reason\": \"...\"}. Set ok=false only for a defect in this list, quoting the criterion id: (1) an acceptance criterion whose Then clause is not observable from outside the system (a response, a stored record, a message, a log entry); (2) a criterion with a time, size or count limit that does not state the limit and the behaviour one unit past it; (3) a non-functional requirement without a number and a measurement method; (4) solution vocabulary (a library, component or data-model choice the ask did not fix); (5) an open question without a recommended answer. Do not judge style, length or priority. ok=true when none of the five apply."
+          }
+        ]
+      },
+      {
+        "matcher": "^(concordia:)?(planner)$",
+        "hooks": [
+          {
+            "type": "prompt",
+            "timeout": 60,
+            "prompt": "You are a reviewer of a Concordia plan artifact (30-plan.md in docs/concordia/work/<current item>/). Read it and answer with JSON {\"ok\": true|false, \"reason\": \"...\"}. Set ok=false only for: (1) a task whose acceptance test is not a concrete name or path; (2) a task that could not leave the test suite green on its own (it depends on a later task's code); (3) two tracks whose file sets overlap; (4) a task larger than one day; (5) a task marked tier judgment that involves no choice the design left open. Quote the task ids. Do not judge ordering preferences. ok=true otherwise."
+          }
+        ]
+      },
+      {
+        "matcher": ".*",
+        "hooks": [
+          { "type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/cost-meter.py\"", "timeout": 30 }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          { "type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/cost-meter.py\"", "timeout": 30 }
+        ]
+      }
+    ],
+    "TaskCompleted": [
+      {
+        "hooks": [
+          { "type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/task-guard.py\"", "timeout": 900 }
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,80 @@
+# concordia: kind=capabilities schema=1
+#
+# WHO FILLS THIS: the scaffolder at inception (real commands for the chosen stack), discovery (detected
+# commands, executed once, failing ones marked) — and nobody else: an item that needs a new command proposes it.
+# WHO READS IT: every agent, through `concordia cap run <name>` — the ONLY way an agent runs the stack (the
+# git-guard denies raw test/deploy commands); doctor (executes every required command and turns red on the
+# first failure); path-guard (paths.protected); the engine (modules → touches_flagged, crosses_modules;
+# environments → staging_defined, production_defined); CI workflows (ci_only commands run there alone).
+#
+# THE ONE RULE: this is the only file in the repository that names the stack. Agents, profiles, hooks and
+# templates never mention pytest, npm, cargo, docker or a cloud by name — they say `test`, `build`, `deploy-staging`.
+# A command that is not configured fails closed (exit 1 with a message), it is never a silent `true`.
+#
+# CHECKS (doctor): every command with required != false exits 0 when run with empty FILE/TEST/BASE_URL env;
+# `audit` is not a no-op (its output changes between a clean tree and a planted test secret);
+# module names and paths equal architecture.md's module map; paths.protected is a superset of the engine
+# defaults; environments.staging.url answers at `health`.
+
+version: 1
+
+commands:
+  # Each command: cmd (sh -c string), optional timeout_s (default 900), required (default true; a required
+  # command that fails makes doctor red), ci_only (refused from an agent session unless CONCORDIA_CI=1; the
+  # lead requests it with an action.requested event and the workflow runs it).
+  # Variables the engine sets: $FILE (fmt), $TEST (test-one), $BASE_URL (smoke, e2e).
+  test:           { cmd: "echo 'test: not configured' >&2; exit 1", timeout_s: 900 }          # whole suite; exit code is the verdict
+  test-changed:   { cmd: "echo 'test-changed: not configured' >&2; exit 1", required: false }  # tests touching the diff; test-guard runs it before a builder stops
+  test-one:       { cmd: "echo 'test-one: not configured ($TEST)' >&2; exit 1", required: false } # one test by name; task-guard runs the task's acceptance test
+  lint:           { cmd: "echo 'lint: not configured' >&2; exit 1" }
+  fmt:            { cmd: "echo 'fmt: not configured ($FILE)' >&2; exit 1" }                    # formats $FILE in place
+  typecheck:      { cmd: "echo 'typecheck: not configured' >&2; exit 1", required: false }
+  audit:          { cmd: "echo 'audit: not configured' >&2; exit 1" }                          # dependency advisories AND secret scan; thresholds in quality-bar.md
+  build:          { cmd: "echo 'build: not configured' >&2; exit 1" }
+  run:            { cmd: "echo 'run: not configured' >&2; exit 1", required: false }           # local server for the verifier
+  e2e:            { cmd: "echo 'e2e: not configured' >&2; exit 1", required: false }           # against $BASE_URL
+  migrate:        { cmd: "echo 'migrate: not configured' >&2; exit 1", required: false }       # forward migration; rollback is its own command
+  smoke:          { cmd: "echo 'smoke: not configured ($BASE_URL)' >&2; exit 1" }              # the deploy gate's staging_smoke_pass fact
+  deploy-staging: { cmd: "echo 'deploy-staging: not configured' >&2; exit 1", ci_only: true }
+  deploy-prod:    { cmd: "echo 'deploy-prod: not configured' >&2; exit 1", ci_only: true }     # behind the deploy gate and the GitHub environment reviewer
+  rollback:       { cmd: "echo 'rollback: not configured' >&2; exit 1", ci_only: true }
+
+paths:
+  # Globs relative to the repository root. source/tests/docs tell the planner and trace matrix where things live;
+  # generated paths are never reviewed line by line; protected paths are denied to every agent (path-guard) and
+  # must be covered by CODEOWNERS (doctor). The engine always protects .claude/**, the ledger, state.json,
+  # engine.lock, .github/workflows/**, .env* and **/secrets/** — list here only what is specific to this repo.
+  source: [src/**]
+  tests: [tests/**]
+  docs: [docs/**, README.md, CHANGELOG.md]
+  generated: []
+  protected: []
+
+modules:
+  # Mirror of architecture.md "Module map": same names, same globs. `flagged` lists sensitive concerns
+  # (auth, pii, payments, network, secrets); a frame or design touching a flagged module routes the
+  # security-architect into design and the security-reviewer into review. A path matched by no module is a
+  # map defect the architect fixes in the same item.
+  # - name: auth
+  #   paths: ["src/auth/**", "tests/auth/**"]
+  #   owner: "@platform"
+  #   flagged: [auth, secrets]
+  []
+
+environments:
+  # staging is required for the release stage (smoke before the deploy gate); production for deploy-prod.
+  # `health` is appended to url by doctor and the release-manager. Credentials never appear here.
+  # staging:    { url: "https://staging.example.com", health: "/healthz" }
+  # production: { url: "https://example.com",         health: "/healthz" }
+  {}
+
+coverage:
+  # tool: the command that prints coverage for changed files (consumed by the merge evidence block);
+  # min_changed_files_pct must equal the Changed-files threshold in quality-bar.md.
+  { tool: "", min_changed_files_pct: 80 }
+
+packages:
+  # Monorepos: one entry per package with its own commands; the engine routes `cap run` by the file set of the
+  # current track. Leave empty for a single-package repository.
+  # - { name: api, root: packages/api, commands: { test: "pnpm -F api test" } }
+  []
