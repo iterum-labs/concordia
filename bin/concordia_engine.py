@@ -35,7 +35,7 @@ except ImportError:  # pragma: no cover
     sys.stderr.write("concordia: PyYAML is required (pip install pyyaml)\n")
     sys.exit(1)
 
-ENGINE_VERSION = "0.1.5"
+ENGINE_VERSION = "0.1.6"
 STAGES = ["frame", "design", "plan", "build", "verify", "review", "release", "learn"]
 KINDS = ["feature", "bugfix", "refactor", "spike", "hotfix", "chore", "inception", "discovery"]
 PREFIX = {"feature": "FEAT", "bugfix": "BUG", "refactor": "REF", "spike": "SPK", "hotfix": "HOT",
@@ -477,6 +477,11 @@ def ledger_append(repo: Repo, item: str, event: str, data: dict | None = None, a
         raise UserError(f"{event} may only be written by the owner (/concordia:gate) or CI")
     if event not in PRIVILEGED_EVENTS | AGENT_EVENTS:
         raise UserError(f"unknown event type {event}")
+    if event == "escalation.raised" and item != "baseline":
+        packet = repo.item_dir(item) / "ESCALATION.md"
+        if not packet.exists():
+            raise UserError(f"write {packet.relative_to(repo.root)} first: the owner answers an escalation against it")
+        data = {**(data or {}), "path": packet.relative_to(repo.root).as_posix(), "hash": packet_hash(packet)}
     events = ledger_read(repo, item)
     prev = events[-1]["hash"] if events else ""
     ev = {"seq": len(events) + 1, "ts": now(), "actor": actor, "item": item, "event": event, "data": data or {}, "prev": prev}
@@ -491,11 +496,35 @@ def ledger_append(repo: Repo, item: str, event: str, data: dict | None = None, a
     return ev
 
 
+TOKEN_KINDS = ("input", "output", "cache_read", "cache_write")
+# Budgets count the tokens a request newly processes or produces. A cache read re-reads context that was counted when
+# it was written, and every request of a long session re-reads all of it, so cache reads are reported and priced but
+# not budgeted (owner's decision, 24 Nov 2026).
+BUDGET_TOKEN_KINDS = ("input", "output", "cache_write")
+ESCALATION_GATE = "escalation"   # an escalation is answered like a gate, against the hash of ESCALATION.md
+
+
+def event_tokens(data: dict) -> dict[str, int] | None:
+    """A stage.cost event's tokens by kind, or None when cost-meter could not measure them ("unknown")."""
+    t = data.get("tokens")
+    if not isinstance(t, dict):
+        return None
+    try:
+        return {k: int(t.get(k, 0) or 0) for k in TOKEN_KINDS}
+    except (TypeError, ValueError):
+        return None
+
+
+def budget_tokens(t: dict[str, int] | None) -> int:
+    return sum(t[k] for k in BUDGET_TOKEN_KINDS) if t else 0
+
+
 def derive(repo: Repo, item: str) -> dict:
     """Replay the ledger into the current state. Never read state.json to decide anything."""
     st: dict[str, Any] = {"item": item, "kind": None, "size": None, "stage": None, "stage_status": None, "loop_target": None,
                           "attempt": {}, "gates": {}, "pending_gate": None, "loops": {}, "pending_actions": [],
-                          "escalation": None, "cost": {"tokens": 0, "by_stage": {}}, "completed": False,
+                          "escalation": None, "completed": False,
+                          "cost": {"tokens": 0, "budget_tokens": 0, "unmetered": 0, "by_stage": {}, "budget_by_stage": {}},
                           "last_event": None, "engine_version": None}
     for ev in ledger_read(repo, item):
         d, e = ev.get("data", {}), ev["event"]
@@ -517,7 +546,12 @@ def derive(repo: Repo, item: str) -> dict:
             st["gates"][d["gate"]] = {"status": d["decision"], "note": d.get("note", ""), "at": ev["ts"],
                                       "packet_hash": d["packet_hash"], "surface": d.get("surface")}
             st["pending_gate"] = None
-            if d["decision"] == "reject":   # a rejection re-runs the stage: it is a loop, and status/report count it as one
+            if d["gate"] == ESCALATION_GATE:   # approved: the item goes on as the note says; rejected: it stops here
+                if d["decision"] == "reject" and st["escalation"]:
+                    st["escalation"] = {**st["escalation"], "decision": "reject", "note": d.get("note", "")}
+                else:
+                    st["escalation"] = None
+            elif d["decision"] == "reject":   # a rejection re-runs the stage: it is a loop, and status/report count it as one
                 st["loops"]["gate_reject"] = st["loops"].get("gate_reject", 0) + 1
         elif e == "loop.started":
             key = d.get("key") or f"{d.get('from')}_to_{d.get('to')}"
@@ -525,16 +559,20 @@ def derive(repo: Repo, item: str) -> dict:
             st["loop_target"] = d.get("to") or key.split("_to_")[-1]
             st["pending_gate"] = None
         elif e == "escalation.raised":
-            st["escalation"] = {"reason": d.get("reason"), "at": ev["ts"]}
+            st["escalation"] = {"reason": d.get("reason"), "at": ev["ts"], "packet_hash": d.get("hash")}
+            st["pending_gate"] = {"gate": ESCALATION_GATE, "packet_hash": d.get("hash"), "at": ev["ts"]}
+            st["gates"][ESCALATION_GATE] = {"status": "requested", "packet_hash": d.get("hash")}
         elif e == "action.requested":
             st["pending_actions"].append({**{k: v for k, v in d.items() if k != "action"}, "action": d["action"], "at": ev["ts"], "seq": ev["seq"]})
         elif e == "action.executed":
             st["pending_actions"] = [a for a in st["pending_actions"] if a["action"] != d["action"]]
         elif e == "stage.cost":
-            t = d.get("tokens") if isinstance(d.get("tokens"), dict) else {}
-            total = sum(int(t.get(k, 0) or 0) for k in ("input", "output", "cache_read", "cache_write"))
-            st["cost"]["tokens"] += total
-            st["cost"]["by_stage"][d.get("stage", "?")] = st["cost"]["by_stage"].get(d.get("stage", "?"), 0) + total
+            t, c, s = event_tokens(d), st["cost"], d.get("stage", "?")
+            c["unmetered"] += t is None
+            c["tokens"] += sum(t.values()) if t else 0
+            c["budget_tokens"] += budget_tokens(t)
+            c["by_stage"][s] = c["by_stage"].get(s, 0) + (sum(t.values()) if t else 0)
+            c["budget_by_stage"][s] = c["budget_by_stage"].get(s, 0) + budget_tokens(t)
         elif e == "item.completed":
             st["completed"] = True
         elif e == "engine.upgraded":
@@ -601,14 +639,15 @@ def gate_request(repo: Repo, item: str, gate: str, packet: Path, render: bool = 
 def gate_decide(repo: Repo, item: str, gate: str, decision: str, note: str, surface: str, ref: str) -> dict:
     if decision not in ("approve", "approve-with-changes", "reject"):
         raise UserError("decision must be approve, approve-with-changes or reject")
-    if decision != "approve" and not note.strip():
-        raise UserError("note required for reject and approve-with-changes")
+    if (decision != "approve" or gate == ESCALATION_GATE) and not note.strip():
+        raise UserError("note required for reject, approve-with-changes and every escalation decision"
+                        if gate == ESCALATION_GATE else "note required for reject and approve-with-changes")
     st = derive(repo, item) if item != "baseline" else {"pending_gate": None}
     pending = st.get("pending_gate")
     if item != "baseline":
         if not pending or pending["gate"] != gate:
             raise UserError(f"no pending gate '{gate}' on {item}" + (f" (pending: {pending['gate']})" if pending else ""))
-        packet = repo.item_dir(item) / "gates" / f"GATE-{gate}.md"
+        packet = repo.item_dir(item) / ("ESCALATION.md" if gate == ESCALATION_GATE else f"gates/GATE-{gate}.md")
         if not packet.exists() or packet_hash(packet) != pending["packet_hash"]:
             raise UserError("packet hash mismatch: the packet changed after it was requested; re-request the gate")
         h = pending["packet_hash"]
@@ -793,7 +832,7 @@ def memory_ops(repo: Repo, item: str, ev: dict) -> list[dict]:
         events = [x for x in ledger_read(repo, item) if x.get("seq", 0) < ev.get("seq", 0)]
         prev = [i for i, x in enumerate(events) if x["event"] == "stage.entered" and (x.get("data") or {}).get("stage") == stage]
         if prev:
-            decided = [x["data"] for x in events[prev[-1]:] if x["event"] == "gate.decided"]
+            decided = [x["data"] for x in events[prev[-1]:] if x["event"] == "gate.decided" and x["data"].get("gate") != ESCALATION_GATE]
             if (("gate_reject" in when and any(x.get("decision") == "reject" for x in decided))
                     or ("budget_cut_scope" in when and stage == "frame" and any(x.get("gate") == "budget" for x in decided))):
                 ops.append({"op": "rollback", "agent": MEMORY_AGENT, "to_checkpoint": f"{item}:{stage}:enter",
@@ -1191,16 +1230,21 @@ def cost_summary(repo: Repo, item: str) -> dict:
     by_stage: dict[str, dict] = {}
     by_loop: dict[str, int] = {}
     by_tier: dict[str, int] = {}
-    total_tokens, total_usd = 0, 0.0
+    total_tokens, total_budget, total_usd, unmetered = 0, 0, 0.0, 0
     for ev in ledger_read(repo, item):
         if ev["event"] != "stage.cost":
             continue
         d = ev["data"]
-        t = {k: int(d.get("tokens", {}).get(k, 0)) for k in ("input", "output", "cache_read", "cache_write")}
+        t = event_tokens(d)
+        if t is None:
+            unmetered += 1
+            continue
         n = sum(t.values())
-        usd = price(repo.engine, d.get("model", ""), t)
-        s = by_stage.setdefault(d.get("stage", "?"), {"tokens": 0, "usd": 0.0, "attempts": set()})
+        usd = price(repo.engine, d.get("model") or "", t)
+        s = by_stage.setdefault(d.get("stage", "?"), {"tokens": 0, "budget_tokens": 0, "usd": 0.0, "attempts": set()})
         s["tokens"] += n
+        s["budget_tokens"] += budget_tokens(t)
+        total_budget += budget_tokens(t)
         s["usd"] += usd
         s["attempts"].add(d.get("loop", 0))
         by_loop[f"{d.get('stage')}#{d.get('loop', 0)}"] = by_loop.get(f"{d.get('stage')}#{d.get('loop', 0)}", 0) + n
@@ -1209,7 +1253,8 @@ def cost_summary(repo: Repo, item: str) -> dict:
         total_usd += usd
     for s in by_stage.values():
         s["attempts"] = len(s["attempts"])
-    return {"tokens": total_tokens, "usd": round(total_usd, 4), "by_stage": by_stage, "by_loop": by_loop, "by_tier": by_tier,
+    return {"tokens": total_tokens, "budget_tokens": total_budget, "unmetered": unmetered, "usd": round(total_usd, 4),
+            "by_stage": by_stage, "by_loop": by_loop, "by_tier": by_tier,
             "label": repo.engine.config.get("prices", {}).get("label", ""), "prices_as_of": repo.engine.config.get("prices", {}).get("prices_as_of")}
 
 
@@ -1812,11 +1857,11 @@ def status(repo: Repo) -> list[dict]:
             prof = repo.engine.profile(kind) if kind in KINDS else {"stages": [], "gates": {}}
         except UserError:
             prof = {"stages": [], "gates": {}}
-        budget = repo.quality_bar_budget(kind, st.get("size") or "M")["per_item"] if kind in KINDS else 0
+        budget = repo.quality_bar_budget(kind, st.get("size") or computed_size(repo, item))["per_item"] if kind in KINDS else 0
         if st["completed"]:
             waiting = f"ci: {st['pending_actions'][0]['action']}" if st["pending_actions"] else "—"
         elif st["escalation"]:
-            waiting = "escalation"
+            waiting = "stopped (escalation rejected)" if st["escalation"].get("decision") == "reject" else "you: escalation"
         elif st["pending_gate"]:
             waiting = f"you: {st['pending_gate']['gate']}"
         elif st["pending_actions"]:
@@ -1830,7 +1875,8 @@ def status(repo: Repo) -> list[dict]:
         out.append({"id": item, "kind": kind, "size": st.get("size") or (computed_size(repo, item) if kind in KINDS else "auto"),
                     "stage": "done" if st["completed"] else (st.get("stage") or "—"),
                     "waiting": waiting, "loops": f"{st['loops'].get('verify_to_build', 0)}/{st['loops'].get('review_to_build', 0)}",
-                    "tokens": cost["tokens"], "usd": cost["usd"], "budget_pct": round(100 * cost["tokens"] / budget) if budget else 0,
+                    "tokens": cost["tokens"], "budget_tokens": cost["budget_tokens"], "usd": cost["usd"],
+                    "budget_pct": round(100 * cost["budget_tokens"] / budget) if budget else 0,
                     "completed": st["completed"]})
     order = {"you": 0, "esc": 1, "age": 2, "lea": 2, "ci:": 3, "—": 4}
     out.sort(key=lambda r: (order.get(r["waiting"][:3], 2), r["id"]))
@@ -2156,8 +2202,8 @@ def _ev_plan(repo: Repo, item: str) -> tuple[list, list]:
     out.append(("Largest task", f"{col(biggest, 'size').upper()}, {col(biggest, 'id')}" if biggest else "no tasks"))
     out.append(("Loop-risk note present", "yes" if _lines(section(plan, "Loop risk")) else "no"))
     b = repo.quality_bar_budget(st.get("kind") or "feature", st.get("size") or computed_size(repo, item))
-    spent = st["cost"]["tokens"]
-    out.append(("Budget", f"per stage {b['per_stage']:,} · per item {b['per_item']:,} tokens; spent so far {spent:,} ({round(100 * spent / b['per_item']) if b['per_item'] else 0} %)"))
+    spent = st["cost"]["budget_tokens"]
+    out.append(("Budget", f"per stage {b['per_stage']:,} · per item {b['per_item']:,} tokens; spent so far {spent:,} ({round(100 * spent / b['per_item']) if b['per_item'] else 0} %; cache reads not counted)"))
     return out, []
 
 
@@ -2294,17 +2340,18 @@ def _ev_budget(repo: Repo, item: str) -> tuple[list, list]:
     b = repo.quality_bar_budget(kind, size)
     source = b["source"]
     c = cost_summary(repo, item)
-    spent = c["tokens"]
+    spent = c["budget_tokens"]
     prof = repo.engine.profile(kind) if kind in KINDS else {"stages": []}
     facts = conditions(repo, item)
     names = [s["name"] for s in active_stages(prof, facts)]
     cur = st.get("stage") or (names[0] if names else "frame")
     remaining = names[names.index(cur):] if cur in names else names
-    projected = spent + sum(_expected_stage_cost(repo, kind, s, b["per_stage"]) for s in remaining)
-    over_stage = next((s for s, v in c["by_stage"].items() if v["tokens"] > b["per_stage"]), None)
+    projected = spent + sum(_expected_stage_cost(repo, kind, s, b["per_stage"], exclude=item) for s in remaining)
+    over_stage = next((s for s, v in c["by_stage"].items() if v["budget_tokens"] > b["per_stage"]), None)
     over = over_stage or ("item total" if spent > b["per_item"] else "projection")
     out = [("Budget (source)", f"tokens {b['per_item']:,} per item · {b['per_stage']:,} per stage ({source})"),
-           ("Spent", f"tokens {spent:,} ({round(100 * spent / b['per_item']) if b['per_item'] else 0} %) · est. ${c['usd']:.2f}"),
+           ("Spent", f"tokens {spent:,} ({round(100 * spent / b['per_item']) if b['per_item'] else 0} %; cache reads not counted: "
+                     f"{c['tokens'] - spent:,} more) · est. ${c['usd']:.2f}" + (f" · {c['unmetered']} unmetered" if c["unmetered"] else "")),
            ("By stage", "table below" if c["by_stage"] else "nothing metered yet"),
            ("By loop", "table below" if c["by_loop"] else "nothing metered yet"),
            ("Stage or loop that exceeded", over),
@@ -2389,6 +2436,12 @@ def guard_agent(repo: Repo, hook: dict) -> dict | None:
     kind = st.get("kind")
     if not kind:
         return deny(f"{item} has no item.created event; the ledger is incomplete")
+    esc = st.get("escalation")
+    if esc and esc.get("decision") == "reject":
+        return deny(f"{item} was stopped when the owner rejected its escalation: {esc.get('note', '')}")
+    if esc:
+        return deny(f"{item} is escalated ({esc['reason']}); nothing runs until the owner answers ESCALATION.md with "
+                    f"/concordia:gate approve|reject {item} escalation \"<note>\"")
     prof = repo.engine.profile(kind)
     facts = conditions(repo, item)
     stage = st.get("stage")
@@ -2447,23 +2500,32 @@ def guard_budget(repo: Repo, hook: dict) -> dict | None:
     st = derive(repo, item)
     if not st.get("kind"):
         return None
-    budget = repo.quality_bar_budget(st["kind"], st.get("size") or "M")
-    spent = st["cost"]["tokens"]
+    budget = repo.quality_bar_budget(st["kind"], st.get("size") or computed_size(repo, item))
+    spent = st["cost"]["budget_tokens"]
     stage = st.get("stage") or "frame"
-    expected = _expected_stage_cost(repo, st["kind"], stage, budget["per_stage"])
+    expected = _expected_stage_cost(repo, st["kind"], stage, budget["per_stage"], exclude=item)
     if spent + expected > budget["per_item"] and st["gates"].get("budget", {}).get("status", "").startswith("approve") is False:
         return deny(f"budget: spent {spent} + expected {expected} for {stage} exceeds item budget {budget['per_item']} tokens; "
                     f"request the budget gate (/concordia:gate approve {item} budget \"raise to N\")")
     return None
 
 
-def _expected_stage_cost(repo: Repo, kind: str, stage: str, default: int) -> int:
-    samples = []
+def _expected_stage_cost(repo: Repo, kind: str, stage: str, default: int, exclude: str | None = None) -> int:
+    """The repo's median budgeted cost of one attempt at this stage, over items of this kind (not `exclude`), once there
+    are three attempts; `default` before that."""
+    per_attempt: dict[tuple[str, Any], int] = {}
     for other in repo.items():
-        for ev in ledger_read(repo, other):
-            if ev["event"] == "stage.cost" and ev["data"].get("stage") == stage:
-                t = ev["data"].get("tokens", {})
-                samples.append(sum(int(t.get(k, 0)) for k in ("input", "output", "cache_read", "cache_write")))
+        if other == exclude:
+            continue
+        events = ledger_read(repo, other)
+        if next((e["data"].get("kind") for e in events if e["event"] == "item.created"), None) != kind:
+            continue
+        for ev in events:
+            t = event_tokens(ev["data"]) if ev["event"] == "stage.cost" and ev["data"].get("stage") == stage else None
+            if t is not None:
+                key = (other, ev["data"].get("loop", 1))
+                per_attempt[key] = per_attempt.get(key, 0) + budget_tokens(t)
+    samples = list(per_attempt.values())
     if len(samples) >= 3:
         samples.sort()
         return samples[len(samples) // 2]
@@ -2472,6 +2534,17 @@ def _expected_stage_cost(repo: Repo, kind: str, stage: str, default: int) -> int
 
 DEFAULT_BRANCHES = ("main", "master")
 PUSH_OPTS_WITH_VALUE = ("-o", "--push-option", "--repo", "--receive-pack", "--exec")
+
+
+def pushes_force(cmd: str) -> bool:
+    """Whether any `git push` in the command forces: `--force`, `--force-with-lease`, `-f` alone or among short flags,
+    or a `+` refspec. Case-sensitive and read from the push's own arguments, so `git commit -F -` beside a push is not one."""
+    for m in re.finditer(r"\bgit\s+push\b([^;&|\n]*)", cmd):
+        for tok in m.group(1).split():
+            if tok.startswith("--force") or (re.fullmatch(r"-[A-Za-z]+", tok) and "f" in tok) or \
+                    (tok.startswith("+") and len(tok) > 1):
+                return True
+    return False
 
 
 def pushes_default_branch(cmd: str, current: str) -> bool:
@@ -2516,7 +2589,7 @@ def guard_bash(repo: Repo, hook: dict) -> dict | None:
         return None
     low = cmd.lower()
     # git safety
-    if re.search(r"\bgit\s+push\b", low) and re.search(r"(--force\b|\s-f\b|--force-with-lease)", low):
+    if pushes_force(cmd):
         return deny("force push is never allowed")
     if re.search(r"\bgit\s+push\b", low) and pushes_default_branch(cmd, git(repo.root, "rev-parse", "--abbrev-ref", "HEAD")):
         return deny("pushing to the default branch is never allowed; work happens on the item branch and merges through a PR")
@@ -2915,6 +2988,8 @@ def cost_meter(repo: Repo, hook: dict) -> dict | None:
     item = repo.current
     if not item:
         return None
+    if not role and (hook.get("hook_event_name") == "SubagentStop" or hook.get("agent_transcript_path")):
+        return None   # an internal fork (an away summary, a prompt suggestion): no role, no transcript on disk
     st = derive(repo, item)
     path = hook.get("agent_transcript_path") or hook.get("transcript_path")
     offsets_file = cache_dir(repo) / "transcript-offsets.json"

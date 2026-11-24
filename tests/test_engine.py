@@ -485,6 +485,10 @@ class TestGuards(RepoCase):
         self.assertIsNotNone(self.bash("git push origin main"))
         self.assertIsNotNone(self.bash("git push --force origin feature/x"))
         self.assertIsNotNone(self.bash("git push -f"))
+        for c in ("git push -uf origin feature/x", "git push origin +feature/x", "git push --force-with-lease origin feature/x"):
+            self.assertIsNotNone(self.bash(c), c)
+        # a commit message read from stdin (`-F -`) beside a push is not a force push (first live run)
+        self.assertIsNone(self.bash("git commit -q -F - <<'EOF'\nmsg\nEOF\ngit push -u origin feature/x"))
         self.assertIsNotNone(self.bash("git commit --no-verify -m x"))
         self.assertIsNotNone(self.bash("git reset --hard HEAD~1"))
         self.assertIsNotNone(self.bash("rm -rf ."))
@@ -1137,6 +1141,104 @@ class TestComplete(RepoCase):
             probs = ce.profile_check(self.engine, "chore")
         self.assertIn("on_complete: unknown action deploy_everything", probs)
         self.assertIn("on_complete.create_item: kind must be one of the kinds", probs)
+
+
+class TestBudgetAndEscalation(RepoCase):
+    def cost(self, item, stage="frame", loop=1, **tokens):
+        data = {"stage": stage, "loop": loop, "agent": "lead", "model": "claude-opus-5-5", "tier": "judgment",
+                "tokens": tokens or "unknown", "wall_s": 1}
+        ce.ledger_append(self.repo, item, "stage.cost", data)
+
+    def spawn(self, role="analyst"):
+        return ce.guard_budget(self.repo, {"tool_name": "Agent", "tool_input": {"subagent_type": f"concordia:{role}"}})
+
+    def test_unmetered_cost_is_counted_apart_and_breaks_nothing(self):
+        """First live run: a "tokens": "unknown" event made budget-guard crash, so every spawn was denied."""
+        item = self.start_feature()
+        ce.ledger_append(self.repo, item, "stage.entered", {"stage": "frame"})
+        self.cost(item)
+        self.cost(item, input=10, output=20, cache_read=1000, cache_write=30)
+        st = ce.derive(self.repo, item)
+        self.assertEqual((st["cost"]["tokens"], st["cost"]["budget_tokens"], st["cost"]["unmetered"]), (1060, 60, 1))
+        c = ce.cost_summary(self.repo, item)
+        self.assertEqual((c["tokens"], c["budget_tokens"], c["unmetered"]), (1060, 60, 1))
+        self.assertIsNone(self.spawn())
+        rows = dict(ce._ev_budget(self.repo, item)[0])
+        self.assertIn("1 unmetered", rows["Spent"])
+
+    def test_the_budget_counts_new_tokens_not_cache_reads(self):
+        item = self.start_feature()                    # size M: 2.5M per item, 400k per stage by default
+        ce.ledger_append(self.repo, item, "stage.entered", {"stage": "frame"})
+        self.cost(item, input=100, output=50000, cache_read=9000000, cache_write=100000)
+        self.assertIsNone(self.spawn())
+        self.cost(item, input=100, output=1000000, cache_read=0, cache_write=1000000)
+        d = self.spawn()
+        self.assertIsNotNone(d)
+        self.assertIn("budget gate", d["hookSpecificOutput"]["permissionDecisionReason"])
+
+    def test_an_unsized_item_is_budgeted_at_its_profile_default(self):
+        """Inception defaults to L (6M per item); the guard used M (2.5M) while the size was not yet known."""
+        self.green()
+        ce.cmd_start(self.repo, "inception", "INC-1", "A roster tool", "auto")
+        ce.ledger_append(self.repo, "INC-1", "stage.entered", {"stage": "frame"})
+        self.assertIsNone(ce.derive(self.repo, "INC-1")["size"])
+        self.cost("INC-1", input=0, output=3000000, cache_read=0, cache_write=0)
+        self.assertIsNone(self.spawn())
+
+    def test_expected_stage_cost_is_the_median_attempt_of_the_same_kind(self):
+        self.green()
+        for i, (kind, totals) in enumerate((("feature", [100, 200]), ("feature", [300]), ("bugfix", [9000, 9000]))):
+            iid = f"{'FEAT' if kind == 'feature' else 'BUG'}-{i + 10}"
+            ce.cmd_start(self.repo, kind, iid, "x", "M", make_current=False)
+            for loop, n in enumerate(totals, 1):
+                self.cost(iid, loop=loop, input=n // 2, output=n - n // 2, cache_read=10 ** 6, cache_write=0)
+                self.cost(iid, loop=loop, input=0, output=0, cache_read=0, cache_write=0)
+            self.cost(iid)                              # unmetered: no sample
+        self.assertEqual(ce._expected_stage_cost(self.repo, "feature", "frame", 7), 200)
+        self.assertEqual(ce._expected_stage_cost(self.repo, "feature", "frame", 7, exclude="FEAT-11"), 7)
+        self.assertEqual(ce._expected_stage_cost(self.repo, "feature", "design", 7), 7)
+
+    def test_cost_meter_skips_internal_forks(self):
+        """Claude Code's away summary stops as a subagent with no type and no transcript on disk."""
+        item = self.start_feature()
+        n = len(ce.ledger_read(self.repo, item))
+        self.assertIsNone(ce.cost_meter(self.repo, {"hook_event_name": "SubagentStop", "agent_transcript_path": str(self.tmp / "none.jsonl")}))
+        self.assertEqual(len(ce.ledger_read(self.repo, item)), n)
+        ev = ce.cost_meter(self.repo, {"hook_event_name": "SubagentStop", "agent_type": "concordia:analyst",
+                                       "agent_transcript_path": str(self.tmp / "none.jsonl")})
+        self.assertEqual(ev["data"]["tokens"], "unknown")          # a role's missing transcript is still recorded
+
+    def test_an_escalation_is_answered_like_a_gate(self):
+        item = self.start_feature()
+        ce.ledger_append(self.repo, item, "stage.entered", {"stage": "frame"})
+        agent = lambda: ce.guard_agent(self.repo, {"tool_name": "Agent", "tool_input": {"subagent_type": "concordia:analyst"}})  # noqa: E731
+        self.assertIsNone(agent())
+        with self.assertRaises(ce.UserError):                       # the owner answers a file, so it must exist
+            ce.ledger_append(self.repo, item, "escalation.raised", {"reason": "engine"})
+        esc = self.write(item, "ESCALATION.md", "# Escalation\n\nOptions: continue, stop.\n")
+        ev = ce.ledger_append(self.repo, item, "escalation.raised", {"reason": "engine", "hash": "typed-by-an-agent"})
+        self.assertEqual(ev["data"]["hash"], ce.packet_hash(esc))   # computed, not claimed
+        st = ce.derive(self.repo, item)
+        self.assertEqual(st["pending_gate"]["gate"], "escalation")
+        self.assertIn("/concordia:gate approve|reject", agent()["hookSpecificOutput"]["permissionDecisionReason"])
+        self.assertEqual(ce.status(self.repo)[0]["waiting"], "you: escalation")
+        with self.assertRaises(ce.UserError):
+            ce.gate_decide(self.repo, item, "escalation", "approve", "", "terminal", "")      # a note is the choice
+        esc.write_text("# Escalation\n\nchanged after it was raised\n")
+        with self.assertRaises(ce.UserError):
+            ce.gate_decide(self.repo, item, "escalation", "approve", "continue", "terminal", "")
+        esc.write_text("# Escalation\n\nOptions: continue, stop.\n")
+        ce.gate_decide(self.repo, item, "escalation", "approve", "engine fixed; continue the frame", "terminal", "")
+        st = ce.derive(self.repo, item)
+        self.assertEqual((st["escalation"], st["pending_gate"], st["loops"].get("gate_reject")), (None, None, None))
+        self.assertIsNone(agent())
+        esc.write_text("# Escalation\n\nThe loop budget is spent.\n")
+        ce.ledger_append(self.repo, item, "escalation.raised", {"reason": "loop budget"})
+        ce.gate_decide(self.repo, item, "escalation", "reject", "stop this item", "terminal", "")
+        st = ce.derive(self.repo, item)
+        self.assertEqual((st["escalation"]["decision"], st["loops"].get("gate_reject")), ("reject", None))
+        self.assertIn("stopped", agent()["hookSpecificOutput"]["permissionDecisionReason"])
+        self.assertTrue(ce.status(self.repo)[0]["waiting"].startswith("stopped"))
 
 
 class TestJudgeOutput(RepoCase):

@@ -48,7 +48,7 @@ The engine is a Claude Code plugin named `concordia`, installed once at user sco
 | `bin/concordia` | One CLI used by hooks, skills and CI: `init`, `doctor`, `start`, `status`, `report`, `ledger append \| derive \| verify \| request \| gate`, `cap run <command>`, `profile get \| check \| eval \| next`, `artifact check`, packet evidence, `trace matrix`, `cost`, `upgrade`, and `hook <guard>` (the eight guards are subcommands; the files in `hooks/` are thin wrappers) | Python 3 with PyYAML as the only dependency; one module (`bin/concordia_engine.py`) so every guard is a unit-testable function; the only code in the engine |
 | `repo-template/` | What `/concordia:init` writes into a repo: `.claude/settings.json` fragment, `docs/concordia/` skeleton, `CLAUDE.md` stub, `capabilities.yaml` with fail-closed stubs, the ci, gates and resume workflows, the approvers file, `project.yaml` (owner settings), `CODEOWNERS` lines | Idempotent; `doctor` later diffs the repo against it |
 
-The engine as delivered in v0.1.5 (119 files):
+The engine as delivered in v0.1.6 (119 files):
 
 ```text
 concordia/                                  # the plugin; nothing in it names a stack
@@ -67,7 +67,7 @@ concordia/                                  # the plugin; nothing in it names a 
 ├── templates/         work/ gates/ baseline/              # 26 templates + capabilities.yaml stub; the template is the schema
 ├── bin/               concordia, concordia_engine.py      # Python 3 + PyYAML, one module
 ├── repo-template/                          # what /concordia:init writes into a repo (Layer 2)
-└── tests/             test_engine.py, test_dryrun.py, fixtures/   # 78 tests that build real git repos in temp dirs
+└── tests/             test_engine.py, test_dryrun.py, fixtures/   # 84 tests that build real git repos in temp dirs
 ```
 
 **Versioning and pinning.** The plugin carries a semantic version. `/concordia:init` writes `docs/concordia/engine.lock` with the version and a checksum of the profiles and templates. `doctor` fails on a mismatch, and `/concordia:upgrade` migrates artifacts and rewrites the lock in a commit of its own, so a work item in flight is never silently moved to a different set of gates.
@@ -200,7 +200,7 @@ One JSON object per line, append-only and hash-chained (each line carries prev a
 | `gate.requested` | lead | gate, packet path + hash, evidence summary |
 | `gate.decided` | **user only** | gate, decision (`approve` / `approve-with-changes` / `reject`), note, `surface: terminal\|github`, `ref` (session id or PR review id), packet hash it answers |
 | `loop.started` | lead | stage looped to, reason, count |
-| `escalation.raised` | lead or hook | why the pipeline stopped |
+| `escalation.raised` | lead or hook | why the pipeline stopped; the path and hash of `ESCALATION.md`, computed by the engine |
 | `action.requested` | lead (headless only) | `push` / `merge` / `deploy-staging` / `deploy-prod`, for the workflow to execute |
 | `action.executed` | CI | the action, run id, result |
 | `baseline.proposed` | any stage agent via lead | proposal path |
@@ -355,6 +355,7 @@ A gate is a named checkpoint with a packet, an approver and a ledger event. The 
 | **baseline** | Accept this description of the repo as canonical | Claims with confidence and evidence links, conflicts found, inferred ADRs awaiting confirmation, doctor result |
 | **decision** | Adopt the spike's recommendation | Criteria → evidence table, the challenger's strongest objection and the response, cost of being wrong |
 | budget (conditional) | Spend more, cut scope, or stop | Spend by stage and by loop, the stage or loop that broke the budget, projected remaining, budget source (profile or quality bar) |
+| escalation (when raised) | Continue as you say, or stop the item | `ESCALATION.md`: what happened, the lead's reading of the cause, the options. A note is required; `approve` clears the escalation, `reject` stops the item. No agent starts while one is open |
 
 ### Packet schema
 
@@ -433,7 +434,7 @@ Every stage records what it cost, in tokens first and estimated money second, so
 | **Headless run result** | The JSON result of a `claude -p` run reports that run's usage and cost; `concordia-resume.yml` appends it | Cost per headless run, attributed to the stage recorded at run start |
 | **OpenTelemetry** | With telemetry enabled, Claude Code exports `claude_code.token.usage` (by token type and model) and `claude_code.cost.usage` in USD, with a `query_source` attribute that separates subagent traffic. The cost figures are approximations; billing stays with the provider | Next version: cross-repo totals, dashboards and a `doctor` comparison against the ledger sum. Nothing in this version depends on it |
 
-Hook input itself carries no usage or cost, and the `usage` the Agent tool returns on `PostToolUse` covers only the subagent's final request, which is why transcripts are the primary source. Transcript format is internal to Claude Code: `cost-meter` ships with fixture transcripts as tests and, when it cannot parse one, records `tokens: unknown` with a warning instead of a guess.
+Claude Code's internal forks (the away summary, prompt suggestions) also fire `SubagentStop`, with no agent type and no transcript on disk; `cost-meter` skips them. Hook input itself carries no usage or cost, and the `usage` the Agent tool returns on `PostToolUse` covers only the subagent's final request, which is why transcripts are the primary source. Transcript format is internal to Claude Code: `cost-meter` ships with fixture transcripts as tests and, when it cannot parse one, records `tokens: unknown` with a warning instead of a guess.
 
 ### The ledger event
 
@@ -441,7 +442,7 @@ Hook input itself carries no usage or cost, and the `usage` the Agent tool retur
 
 ### Budgets and the budget gate
 
-`quality-bar.md` holds default budgets per kind and size: tokens per stage and tokens per item. A profile may tighten them, never loosen them. `budget-guard` runs beside `gate-guard` before every spawn and compares spend to date plus the stage's expected cost (the repo's own median for that stage and kind once it has three samples, the profile default before that) with the budget. Over budget it appends `escalation.raised` with reason `budget` and requests a **budget gate** whose packet shows spend by stage, spend by loop, the stage or loop that broke the budget, projected remaining, and three options: raise the budget (note required), cut scope (back to the frame gate), stop the item. `budget` is conditional in every profile and never fires on a first run of a stage within budget, so an item that behaves never sees it.
+`quality-bar.md` holds default budgets per kind and size: tokens per stage and tokens per item. A budget counts the tokens a request newly processes or produces: input, output and cache writes. Cache reads are recorded and priced but not budgeted, because each request of a long session re-reads its whole cached context; an unmetered event (`tokens: unknown`) is counted apart and shown in the budget packet. Until the size is computed, an item is budgeted at its profile's default size. A profile may tighten them, never loosen them. `budget-guard` runs beside `gate-guard` before every spawn and compares spend to date plus the stage's expected cost (the repo's own median for that stage and kind once it has three samples, the profile default before that) with the budget. Over budget it appends `escalation.raised` with reason `budget` and requests a **budget gate** whose packet shows spend by stage, spend by loop, the stage or loop that broke the budget, projected remaining, and three options: raise the budget (note required), cut scope (back to the frame gate), stop the item. `budget` is conditional in every profile and never fires on a first run of a stage within budget, so an item that behaves never sees it.
 
 ### Where cost shows up
 
@@ -561,7 +562,7 @@ The engine needs little, and what it needs is checked by `doctor` rather than as
 
 This section is written to be handed to a Claude Code session together with this document. The engine is itself software: build it in its own repository (`concordia-engine`), test-first, in the phases below, one PR per phase with the phase's acceptance criteria as the PR checklist.
 
-**Status at v0.1.5 (24 Nov 2026).** v0.1.4 and v0.1.5 fix what the first live run found (below); v0.1.3 added solo mode (`project.yaml`, see Enforcement); v0.1.2 added `concordia complete` (phase 3's open item); v0.1.1 added the memory adapter (phase 5). **At v0.1.0 (16 Nov 2026)** the engine bundle existed and its 42 tests passed on real git repositories built in temporary directories, including scripted end-to-end dry runs of inception and discovery against the real engine with stub agents; nothing has yet run against live agents. Per phase:
+**Status at v0.1.6 (24 Nov 2026).** v0.1.4 to v0.1.6 fix what the first live run found (below); v0.1.3 added solo mode (`project.yaml`, see Enforcement); v0.1.2 added `concordia complete` (phase 3's open item); v0.1.1 added the memory adapter (phase 5). **At v0.1.0 (16 Nov 2026)** the engine bundle existed and its 42 tests passed on real git repositories built in temporary directories, including scripted end-to-end dry runs of inception and discovery against the real engine with stub agents; nothing has yet run against live agents. Per phase:
 
 | Phase | Delivered | Open |
 | --- | --- | --- |
@@ -586,6 +587,13 @@ This section is written to be handed to a Claude Code session together with this
 *Decision (owner, 24 Nov 2026): the engine writes the judges' output.* The verifier, code-reviewer, security-reviewer and design-reviewer keep no `Edit` or `Write`. Each ends with its output as its final message; at `SubagentStop`, `artifact-guard` writes it (a reviewer's section, the verifier's whole file, or `evidence/<stage>-<role>.md`) and checks it, and a failed check sends the role back. `path-guard` keeps every agent, the lead included, out of those files, so a verdict reaches the owner as the judge gave it. Alternatives rejected: the lead pasting the verdict in (a prompt rule only), and `Write` for the judges narrowed by `path-guard` (weakens invariant 6 at L1). Still open: the verifier and the two code-level reviewers have Bash, and a shell redirect is not a tool call `path-guard` sees; the verifier uses it to save evidence.
 
 It also found three engine bugs: the shell guards counted `2>&1` and a commit trailer's `<email>` as writes, so `init` could not commit `project.yaml` and the lead could not read a ledger with `cat`; `git push -u origin main` passed the default-branch guard, which now reads options and refspecs wherever they stand; and `doctor` counted its own previous output as uncommitted work. The `init` and `start` skills now say who pushes the default branch the first time (the owner) and that `concordia start` takes the ask in `--ask` and does nothing with git.
+
+**First live run, resumed on v0.1.5.** The analyst still could not start. `budget-guard` crashed on a cost event recorded as `tokens: unknown` and so denied every spawn; the lead raised an escalation, which nothing in the engine could clear. Two more findings stood behind the crash. First, the lead's own sessions had used 8.0M tokens in the frame stage, 7.6M of them cache reads, over even the size-L item budget. Second, the guard budgeted an item whose size was not yet computed as M, while inception defaults to L. The unknown events came from Claude Code's away summary, an internal fork that fires `SubagentStop` with no agent type and no transcript on disk. In v0.1.6:
+
+- Every reader of `stage.cost` treats `unknown` as unmetered and counts it apart. `cost-meter` skips internal forks. The expected cost of a stage is the median per attempt over items of the same kind.
+- *Decision (owner, 24 Nov 2026): budgets count new tokens.* Input, output and cache writes; cache reads are recorded and priced but not budgeted. Rejected: counting cache reads at their 10 % price, and keeping all tokens with budgets raised about tenfold.
+- *Decision (owner, 24 Nov 2026): an escalation is answered like a gate.* The engine hashes `ESCALATION.md` into `escalation.raised`, the owner answers with `/concordia:gate approve|reject <ID> escalation "<note>"` against that hash, and no agent starts in between. Rejected: letting the next gate decision clear it implicitly.
+- An unsized item is budgeted at its profile's default size. `git-guard` read `git commit -F -` beside a push as a force push; force detection now reads only the push's own arguments, case-sensitively, and also catches `+` refspecs and `-uf`.
 
 Five assumptions about the host are listed in the engine README under *Things to verify on your Claude Code version*, each a five-minute check: named skill arguments are substituted before the gate skill's shell line runs; `SubagentStop` input carries `agent_type`, `agent_id` and `agent_transcript_path`; `claude -p --plugin-dir` loads the engine headlessly and its result carries usage; plugin agents ignore frontmatter `hooks`; transcript lines carry `message.usage` and `message.model`.
 
