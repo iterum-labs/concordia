@@ -57,10 +57,10 @@ GOOD: P-2 | engine | add to rubric frame.md: "every criterion with a time or siz
 | P-1 | baseline / engine / conventions / role-notes | | | |
 
 ## Memory promotions
-<!-- Episodic notes worth keeping become role notes; a role note that recurred across items becomes a baseline proposal; stale role notes are listed for trimming. -->
+<!-- Episodic notes and the roles' *Notes for the retro* worth keeping become role notes (`concordia complete` appends them; no agent writes a notes file); a role note that recurred across items becomes a baseline proposal; stale role notes are listed for trimming. -->
 | From | To | Note |
 | --- | --- | --- |
-| episodic | role notes (`<role>/MEMORY.md`) | |
+| episodic, or a role's *Notes for the retro* | role notes (`<role>/MEMORY.md`) | |
 | episodic decision without an ADR | baseline proposal (the ADR) | |
 | global preference not in conventions | conventions proposal | |
 | role notes | baseline proposal | |

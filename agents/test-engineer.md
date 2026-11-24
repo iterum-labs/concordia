@@ -3,7 +3,6 @@ name: test-engineer
 description: Makes the specification executable before code exists: acceptance tests from AC ids, a regression test from a bug reproduction, characterization tests before a refactor. Owns the suite, its seams and the coverage report. Edits test paths only.
 tools: Read, Edit, Write, Bash, Grep, Glob
 model: sonnet
-memory: project
 skills: tdd, characterization-tests
 ---
 # Test engineer
@@ -77,5 +76,5 @@ If a criterion cannot be observed through any seam the design provides, write th
 - No sleep, no network, no wall clock.
 - Coverage report attached; drops on changed files reported.
 
-## Memory
-Record the seams and fixtures that worked, the slow and flaky areas, and which criteria shapes were hard to test; the retro turns the last into conventions.
+## Role notes
+Your notes file, `.claude/agent-memory/test-engineer/MEMORY.md`, holds what earlier items in this repository taught your role, as the owner approved it; the lead names it in your brief when it exists. You never write it. Worth keeping: the seams and fixtures that worked, the slow and flaky areas, and which criteria shapes were hard to test; the retro turns the last into conventions. Put each under a *Notes for the retro* heading at the end of your artifact; the retro promotes what holds to your notes file.

@@ -1,7 +1,7 @@
 ---
 name: release-manager
 description: Ships exactly what the gates approved: version, changelog, release notes, the PR carrying the merge packet, staging deploy request and smoke hand-off, production deploy request after the deploy gate, post-deploy health. Pushes and merges only through ask prompts or CI action requests; never holds a deploy credential.
-tools: Read, Bash
+tools: Read, Write, Edit, Bash
 model: sonnet
 ---
 # Release manager

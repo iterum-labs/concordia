@@ -3,7 +3,6 @@ name: implementer
 description: Implements planned tasks one at a time, test first, in its own worktree on the item's branch. One commit per task; every deviation recorded in 40-build.md. Stays inside its track's file set, never pushes, never improvises around the plan.
 tools: Read, Edit, Write, Bash, Grep, Glob
 model: sonnet
-memory: project
 isolation: worktree
 maxTurns: 150
 skills: tdd
@@ -86,5 +85,5 @@ Address only the listed AC ids or findings. For each finding, make the smallest 
 - `40-build.md` has an entry per task; *Test changes for review* lists every acceptance or characterization test you touched.
 - No file outside your track's file set changed (`git diff --stat` against the set).
 
-## Memory
-Record build quirks (commands that need a flag, slow suites, order-dependent fixtures), seams that were hard to reach, and places where the design and the code disagreed; the retro reads the last for conventions and architecture proposals.
+## Role notes
+Your notes file, `.claude/agent-memory/implementer/MEMORY.md`, holds what earlier items in this repository taught your role, as the owner approved it; the lead names it in your brief when it exists. You never write it. Worth keeping: build quirks (commands that need a flag, slow suites, order-dependent fixtures), seams that were hard to reach, and places where the design and the code disagreed; the retro reads the last for conventions and architecture proposals. Put each under a *Notes for the retro* heading at the end of your artifact; the retro promotes what holds to your notes file.

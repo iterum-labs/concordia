@@ -35,13 +35,16 @@ except ImportError:  # pragma: no cover
     sys.stderr.write("concordia: PyYAML is required (pip install pyyaml)\n")
     sys.exit(1)
 
-ENGINE_VERSION = "0.1.4"
+ENGINE_VERSION = "0.1.5"
 STAGES = ["frame", "design", "plan", "build", "verify", "review", "release", "learn"]
 KINDS = ["feature", "bugfix", "refactor", "spike", "hotfix", "chore", "inception", "discovery"]
 PREFIX = {"feature": "FEAT", "bugfix": "BUG", "refactor": "REF", "spike": "SPK", "hotfix": "HOT",
           "chore": "CHORE", "inception": "INC", "discovery": "DISC"}
 JUDGING_ROLES = {"verifier", "code-reviewer", "security-reviewer", "design-reviewer"}
 BUILD_ROLES = {"implementer", "scaffolder"}
+# Roles whose every output lives in docs/concordia/ (frame, design, ADRs, threat model, plan, learn): path-guard
+# keeps their Write and Edit there.
+DOCS_ONLY_ROLES = {"analyst", "architect", "security-architect", "planner", "retro-analyst"}
 ID_RE = re.compile(r"\b(AC|INV|NFR|OQ|Q|C|D|T|F|P)-(\d+)\b")
 PRIVILEGED_EVENTS = {"gate.decided", "action.executed"}
 AGENT_EVENTS = {"stage.entered", "stage.exited", "gate.requested", "loop.started", "escalation.raised",
@@ -2567,6 +2570,9 @@ def guard_path(repo: Repo, hook: dict) -> dict | None:
         return None
     if match_any(rel, repo.protected_paths):
         return deny(f"{rel} is a protected path")
+    role = role_of(hook.get("agent_type"))
+    if role in DOCS_ONLY_ROLES and not rel.startswith("docs/concordia/"):
+        return deny(f"the {role} writes only under docs/concordia/; {rel} is a builder's to change")
     item = repo.current
     if not item:
         return None
@@ -2578,6 +2584,13 @@ def guard_path(repo: Repo, hook: dict) -> dict | None:
         name = rel.split("/", 4)[-1]
         if name == "00-ask.md":
             return deny("00-ask.md is the owner's words and is never edited")
+        judges = "|".join(sorted(JUDGING_ROLES))
+        if name == "50-verify.md" or re.fullmatch(rf"evidence/[a-z-]+-({judges})\.md", name) or (
+                name == "60-review.md" and (role in JUDGING_ROLES or not stage or kind not in KINDS
+                                            or role not in allowed_roles(repo.engine.profile(kind), conditions(repo, item),
+                                                                         stage_by_name(repo.engine.profile(kind), stage) or {}))):
+            return deny(f"{name} holds a judge's output, which the engine writes from the judge's final message; "
+                        "no agent edits it")
         if stage and kind in KINDS:
             prof = repo.engine.profile(kind)
             s = stage_by_name(prof, stage) or {}
@@ -2604,8 +2617,178 @@ def guard_path(repo: Repo, hook: dict) -> dict | None:
     return None
 
 
+# Judging roles hold no Edit or Write (invariant 6). Their final message is their output, and artifact-guard writes it
+# at SubagentStop, before it checks the stage's outputs: a reviewer's section of the review file, the verifier's whole
+# verification file, or, in a stage that has no place for the role, evidence/<stage>-<role>.md. A judge never writes
+# another judge's section; to the sections no judge owns (re-check log, observations) it can only add lines.
+JUDGE_SECTIONS = {"code-reviewer": "Code review", "security-reviewer": "Security review", "design-reviewer": "Design review"}
+_HEADING = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
+
+
+def final_message(hook: dict) -> str:
+    """The subagent's last answer: `last_assistant_message` from the hook input, else the last assistant text in its
+    transcript (all text blocks of that message, in order)."""
+    msg = hook.get("last_assistant_message")
+    if isinstance(msg, str) and msg.strip():
+        return msg
+    path = hook.get("agent_transcript_path")
+    if not path or not Path(path).is_file():
+        return ""
+    msgs = []
+    for line in Path(path).read_text(encoding="utf-8", errors="ignore").splitlines():
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        m = e.get("message") if isinstance(e, dict) else None
+        if isinstance(m, dict) and m.get("role") == "assistant":
+            msgs.append(m)
+
+    def texts(m: dict) -> list[str]:
+        c = m.get("content")
+        if isinstance(c, str):
+            return [c]
+        return [b.get("text", "") for b in c or [] if isinstance(b, dict) and b.get("type") == "text"]
+
+    found: list[str] = []
+    last_id = None
+    for m in reversed(msgs):
+        if not found:
+            if texts(m):
+                found, last_id = texts(m), m.get("id")
+                if last_id is None:
+                    break
+        elif m.get("id") == last_id:
+            found = texts(m) + found
+        else:
+            break
+    return "\n".join(found)
+
+
+def _outside_comments(lines: list[str]) -> list[bool]:
+    """For each line, whether it lies outside an HTML comment, so a heading inside a template's guidance is ignored."""
+    out, inside = [], False
+    for line in lines:
+        out.append(not inside and not line.lstrip().startswith("<!--"))
+        if "<!--" in line and "-->" not in line.split("<!--", 1)[1]:
+            inside = True
+        elif inside and "-->" in line:
+            inside = False
+    return out
+
+
+def _section_span(lines: list[str], heading: str) -> tuple[int, int] | None:
+    """[start, end) of the level-2 section `## heading` (case-insensitive), ending at the next heading of level 1 or 2."""
+    ok = _outside_comments(lines)
+    start = None
+    for i, line in enumerate(lines):
+        m = _HEADING.match(line)
+        if not m or not ok[i]:
+            continue
+        if start is None:
+            if len(m.group(1)) == 2 and m.group(2).lower() == heading.lower():
+                start = i
+        elif len(m.group(1)) <= 2:
+            return start, i
+    return (start, len(lines)) if start is not None else None
+
+
+def _unfence(lines: list[str]) -> list[str]:
+    while lines and not lines[-1].strip():
+        lines = lines[:-1]
+    return lines[:-1] if lines and lines[-1].strip().startswith("```") else lines
+
+
+def judge_output(repo: Repo, item: str, st: dict, stage: dict, roles: set[str], role: str, hook: dict) -> list[str]:
+    """Write a judging role's final message where its output belongs. Returns problems (the role answers again)."""
+    msg = final_message(hook)
+    if not msg.strip():
+        return [f"the {role} has no Write: end with your output as your final message, and the engine saves it"]
+    outputs = stage_outputs(repo, item, stage)
+    loop = st["attempt"].get(stage["name"], 1)
+    heading = JUDGE_SECTIONS.get(role)
+    for o, p in outputs:
+        tpl = repo.engine.root / "templates" / "work" / o
+        if not (heading and tpl.exists() and _section_span(tpl.read_text(encoding="utf-8").splitlines(), heading)):
+            continue
+        lines = msg.splitlines()
+        span = _section_span(lines, heading)
+        if span is None:
+            return [f"{o}: end with your section as your final message, from its `## {heading}` heading to its VERDICT "
+                    f"line; the engine writes it into {o}"]
+        new = _unfence(lines[span[0]:span[1]])
+        tpl_text = tpl.read_text(encoding="utf-8")
+        # sections no judge owns (a re-check log, observations) are shared: each judge's new lines are appended
+        shared = [h for lvl, h in headings(tpl_text) if lvl == 2 and h not in JUDGE_SECTIONS.values()]
+        with file_lock(p):
+            # a new file starts from the template without its placeholder verdicts, so a section no judge has written
+            # yet never reads as a verdict
+            md = p.read_text(encoding="utf-8") if p.exists() else re.sub(
+                r"(?m)^VERDICT:.*\n", "", tpl_text.replace("{{ID}}", item).replace("{{n}}", str(loop)))
+            have = md.splitlines()
+            old = _section_span(have, heading)
+            have = have[:old[0]] + new + [""] + have[old[1]:] if old else have + [""] + new
+            for h in shared:
+                theirs, mine = _section_span(lines, h), _section_span(have, h)
+                if not theirs or not mine:
+                    continue
+                present = {ln.strip() for ln in have[mine[0]:mine[1]]}
+                add = [ln for ln in _unfence(lines[theirs[0] + 1:theirs[1]]) if ln.strip() and ln.strip() not in present]
+                end = mine[1]
+                while end > mine[0] + 1 and not have[end - 1].strip():
+                    end -= 1
+                have = have[:end] + add + have[end:]
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("\n".join(have).rstrip("\n") + "\n", encoding="utf-8")
+        return []
+    if len(outputs) == 1 and roles == {role}:
+        o, p = outputs[0]
+        lines = msg.splitlines()
+        first = next((i for i, line in enumerate(lines) if line.startswith("<!-- concordia:")), None)
+        if first is None:
+            return [f"{o}: end with the whole file as your final message, from its first line `<!-- concordia: ...`; "
+                    f"the engine writes it"]
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("\n".join(_unfence(lines[first:])) + "\n", encoding="utf-8")
+        return []
+    ev = repo.item_dir(item) / "evidence" / f"{stage['name']}-{role}.md"
+    ev.parent.mkdir(parents=True, exist_ok=True)
+    ev.write_text(msg.strip() + "\n", encoding="utf-8")
+    return []
+
+
+class file_lock:
+    """An exclusive lock beside `path` (portable: an O_EXCL lock file), for writers that may run in parallel, such as
+    two reviewers stopping at once. A lock older than two minutes is taken as left by a killed hook."""
+
+    def __init__(self, path: Path, timeout: float = 30.0):
+        self.lock, self.timeout = path.with_name(f".{path.name}.lock"), timeout
+
+    def __enter__(self) -> "file_lock":
+        self.lock.parent.mkdir(parents=True, exist_ok=True)
+        deadline = time.monotonic() + self.timeout
+        while True:
+            try:
+                os.close(os.open(self.lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+                return self
+            except FileExistsError:
+                try:
+                    if time.time() - self.lock.stat().st_mtime > 120:
+                        self.lock.unlink(missing_ok=True)
+                        continue
+                except FileNotFoundError:
+                    continue
+                if time.monotonic() > deadline:
+                    raise UserError(f"{self.lock.name[1:-5]} is locked by another writer ({self.lock})")
+                time.sleep(0.05)
+
+    def __exit__(self, *exc: object) -> None:
+        self.lock.unlink(missing_ok=True)
+
+
 def stop_artifacts(repo: Repo, hook: dict) -> list[str]:
-    """SubagentStop: the stage's outputs exist and pass their checks. Returns problems (exit 2 if any)."""
+    """SubagentStop: the stage's outputs exist and pass their checks. Returns problems (exit 2 if any). A judging
+    role's output is first written from its final message."""
     role = role_of(hook.get("agent_type"))
     item = repo.current
     if not item or not (repo.engine.root / "agents" / f"{role}.md").exists():
@@ -2618,6 +2801,10 @@ def stop_artifacts(repo: Repo, hook: dict) -> list[str]:
     roles = allowed_roles(prof, conditions(repo, item), s)
     if role not in roles:
         return []
+    if role in JUDGING_ROLES:
+        problems = judge_output(repo, item, st, s, roles, role, hook)
+        if problems:
+            return problems
     problems = []
     for o, p in stage_outputs(repo, item, s):
         if len(roles) > 1 and (not p.exists() or untouched_template(repo, p)):

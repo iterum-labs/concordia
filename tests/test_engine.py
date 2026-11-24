@@ -552,6 +552,41 @@ class TestGuards(RepoCase):
         self.assertIsNotNone(self.path("Write", f"docs/concordia/work/{item}/20-design.md"))
         self.assertIsNone(self.path("Write", f"docs/concordia/work/{item}/gates/GATE-frame.md"))
 
+    def test_path_guard_keeps_the_docs_only_roles_in_docs_concordia(self):
+        """The analyst, architect, security-architect, planner and retro-analyst write their artifacts, and nothing else."""
+        item = self.start_feature()
+        self.real_caps()
+        ce.ledger_append(self.repo, item, "stage.entered", {"stage": "frame"})
+        write = lambda agent, rel: ce.guard_path(self.repo, {"tool_name": "Write", "agent_type": agent,  # noqa: E731
+                                                            "tool_input": {"file_path": str(self.root / rel)}})
+        self.assertIsNone(write("concordia:analyst", f"docs/concordia/work/{item}/10-frame.md"))
+        for agent in ("concordia:analyst", "concordia:planner", "retro-analyst"):
+            self.assertIsNotNone(write(agent, "src/app.py"), agent)
+            self.assertIsNotNone(write(agent, "README.md"), agent)
+        self.assertIsNotNone(write("concordia:architect", str(self.tmp / "elsewhere.md")))
+        self.assertIsNone(write("concordia:implementer", "src/app.py"))
+        self.assertIsNone(write("concordia:release-manager", "CHANGELOG.md"))
+        self.assertIsNone(ce.guard_path(self.repo, {"tool_name": "Read", "agent_type": "concordia:analyst",
+                                                    "tool_input": {"file_path": str(self.root / "src/app.py")}}))
+
+    def test_path_guard_leaves_the_judges_output_to_the_engine(self):
+        """No agent, the lead included, edits a verdict: the engine writes it from the judge's final message."""
+        write = lambda agent, rel: ce.guard_path(self.repo, {"tool_name": "Write", "agent_type": agent,  # noqa: E731
+                                                            "tool_input": {"file_path": str(self.root / rel)}})
+        item = self.start_feature()
+        ce.ledger_append(self.repo, item, "stage.entered", {"stage": "review"})
+        w = f"docs/concordia/work/{item}"
+        for agent in ("concordia:lead", None, "concordia:code-reviewer", "concordia:implementer"):
+            self.assertIsNotNone(write(agent, f"{w}/60-review.md"), agent)
+            self.assertIsNotNone(write(agent, f"{w}/50-verify.md"), agent)
+            self.assertIsNotNone(write(agent, f"{w}/evidence/review-code-reviewer.md"), agent)
+        self.assertIsNone(write("concordia:lead", f"{w}/evidence/ac-3.http"))
+        self.assertIsNone(ce.guard_path(self.repo, {"tool_name": "Read", "tool_input": {"file_path": str(self.root / w / "60-review.md")}}))
+        ce.cmd_start(self.repo, "inception", "INC-1", "A roster tool", "S")
+        ce.ledger_append(self.repo, "INC-1", "stage.entered", {"stage": "review"})
+        self.assertIsNone(write("concordia:security-architect", "docs/concordia/work/INC-1/60-review.md"))   # a non-judging reviewer
+        self.assertIsNotNone(write("concordia:lead", "docs/concordia/work/INC-1/60-review.md"))
+
     def test_track_boundary_in_worktree(self):
         item = self.start_feature()
         self.real_caps()
@@ -1104,6 +1139,90 @@ class TestComplete(RepoCase):
         self.assertIn("on_complete.create_item: kind must be one of the kinds", probs)
 
 
+class TestJudgeOutput(RepoCase):
+    """Judging roles have no Write (invariant 6): artifact-guard writes a judge's final message where it belongs."""
+    CODE = ("Here is my review.\n\n```markdown\n## Code review\n### Findings\n"
+            "| Id | File:line | Severity | Concerns (T-n / D-n) | Problem | Why it matters | Smallest fix | Status |\n"
+            "| --- | --- | --- | --- | --- | --- | --- | --- |\n"
+            "| F-1 | src/a.py:3 | minor | T-1 | x | y | z | open |\n"
+            "### Conformance to design\nAs designed.\n### Tests\nFine.\n"
+            "VERDICT: approve · blocker 0 · major 0 · minor 1 · nit 0\n\n"
+            "## Security review\nVERDICT: changes-required\n\n"
+            "## Re-check log\n| Loop | Reviewer | Findings re-checked | Resolved | Open | Regressed |\n"
+            "| --- | --- | --- | --- | --- | --- |\n| 1 | code-reviewer | — | 0 | 1 | 0 |\n```\n")
+    SEC = ("## Security review\n### Findings\n"
+           "| Id | File:line | Severity | Category / CWE | Threat-model row | Exploit sketch | Smallest fix | Status |\n"
+           "| --- | --- | --- | --- | --- | --- | --- | --- |\n### Audit\n| Source | Finding | Severity | Disposition |\n"
+           "| --- | --- | --- | --- |\n| dependency audit | none | — | — |\nVERDICT: approve · blocker 0 · major 0 · minor 0\n\n"
+           "## Re-check log\n| 1 | security-reviewer | — | 0 | 0 | 0 |\n")
+
+    def stage(self, name):
+        item = self.start_feature()
+        ce.ledger_append(self.repo, item, "stage.entered", {"stage": name})
+        return item, ce.derive(self.repo, item), ce.stage_by_name(self.repo.engine.profile("feature"), name)
+
+    def judge(self, item, st, stage, roles, role, text):
+        return ce.judge_output(self.repo, item, st, stage, set(roles), role, {"last_assistant_message": text})
+
+    def test_a_reviewer_writes_its_own_section_and_adds_to_the_shared_ones(self):
+        item, st, stage = self.stage("review")
+        roles, path = ["code-reviewer", "security-reviewer"], self.repo.item_dir(item) / "60-review.md"
+        self.assertEqual(self.judge(item, st, stage, roles, "code-reviewer", self.CODE), [])
+        md = path.read_text()
+        self.assertIn(f"# {item} · Review", md)
+        self.assertIn("| F-1 | src/a.py:3 | minor |", md)
+        self.assertNotIn("```", md)
+        # the other judge's section in the message is ignored, and the template's placeholder verdicts are gone
+        self.assertEqual(re.findall(r"(?m)^VERDICT:.*", md), ["VERDICT: approve · blocker 0 · major 0 · minor 1 · nit 0"])
+        self.assertIn("| 1 | code-reviewer | — | 0 | 1 | 0 |", md)
+        self.assertEqual(ce.artifact_check(self.repo, path), [])
+        for _ in range(2):                                      # a judge that stops twice rewrites, never duplicates
+            self.assertEqual(self.judge(item, st, stage, roles, "security-reviewer", self.SEC), [])
+        md = path.read_text()
+        self.assertIn("| F-1 | src/a.py:3 | minor |", md)
+        self.assertEqual(len(re.findall(r"(?m)^VERDICT:", md)), 2)
+        self.assertEqual((md.count("| 1 | security-reviewer |"), md.count("| 1 | code-reviewer |")), (1, 1))
+        self.assertEqual(ce.artifact_check(self.repo, path), [])
+        # without its own section, or without any answer, the judge is sent back
+        probs = self.judge(item, st, stage, roles, "code-reviewer", "All good, approve.")
+        self.assertTrue(probs and "`## Code review`" in probs[0])
+        self.assertTrue(self.judge(item, st, stage, roles, "code-reviewer", "  "))
+        self.assertTrue(ce.stop_artifacts(self.repo, {"agent_type": "concordia:code-reviewer", "last_assistant_message": "LGTM"}))
+
+    def test_the_verifier_writes_its_whole_file_and_a_judge_with_no_place_writes_evidence(self):
+        from _evidence_fixtures import VERIFY
+        item, st, stage = self.stage("verify")
+        self.assertTrue(self.judge(item, st, stage, ["verifier"], "verifier", "## Criteria\nall pass"))
+        self.assertEqual(self.judge(item, st, stage, ["verifier"], "verifier", f"Done.\n\n```\n{VERIFY}```\n"), [])
+        self.assertEqual((self.repo.item_dir(item) / "50-verify.md").read_text().strip(), VERIFY.strip())
+        design = ce.stage_by_name(self.repo.engine.profile("feature"), "design")
+        self.assertEqual(self.judge(item, st, design, ["architect", "design-reviewer"], "design-reviewer", "No defect.\nVERDICT: approve"), [])
+        self.assertEqual((self.repo.item_dir(item) / "evidence" / "design-design-reviewer.md").read_text(), "No defect.\nVERDICT: approve\n")
+
+    def test_final_message_falls_back_to_the_transcript(self):
+        msg = lambda i, *blocks: {"type": "assistant", "message": {"role": "assistant", "id": i, "content": list(blocks)}}  # noqa: E731
+        lines = [msg("m1", {"type": "text", "text": "thinking aloud"}), msg("m1", {"type": "tool_use", "name": "Read", "input": {}}),
+                 {"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "content": "x"}]}},
+                 msg("m2", {"type": "text", "text": "## Code review"}), msg("m2", {"type": "text", "text": "VERDICT: approve"})]
+        tp = self.tmp / "agent.jsonl"
+        tp.write_text("\n".join(json.dumps(line) for line in lines) + "\nnot json\n")
+        self.assertEqual(ce.final_message({"agent_transcript_path": str(tp)}), "## Code review\nVERDICT: approve")
+        self.assertEqual(ce.final_message({"last_assistant_message": "given", "agent_transcript_path": str(tp)}), "given")
+        self.assertEqual(ce.final_message({}), "")
+
+    def test_file_lock_waits_and_takes_over_a_stale_lock(self):
+        import time
+        path, lock = self.tmp / "f.md", self.tmp / ".f.md.lock"
+        lock.write_text("")
+        with self.assertRaises(ce.UserError):
+            with ce.file_lock(path, timeout=0.2):
+                pass
+        os.utime(lock, (time.time() - 600, time.time() - 600))
+        with ce.file_lock(path, timeout=1):
+            self.assertTrue(lock.exists())
+        self.assertFalse(lock.exists())
+
+
 class TestOwner(RepoCase):
     def test_init_names_the_users_login_and_doctor_flags_a_placeholder(self):
         self.assertIn("/docs/concordia/baseline/    @octo-owner", (self.root / ".github" / "CODEOWNERS").read_text())
@@ -1316,6 +1435,27 @@ class TestEngineHygiene(unittest.TestCase):
         names = [n.strip() for n in allow.split(",")]
         roles = sorted(p.stem for p in (ENGINE / "agents").glob("*.md") if p.stem != "lead")
         self.assertEqual(sorted(names), [f"concordia:{r}" for r in roles])
+
+    def tools(self, role: str) -> list[str]:
+        head = (ENGINE / "agents" / f"{role}.md").read_text().split("---")[1]
+        line = next(l for l in head.splitlines() if l.startswith("tools:"))
+        return [t.strip() for t in re.sub(r"Agent\([^)]*\)", "Agent", line[len("tools:"):]).split(",")]
+
+    def test_no_role_turns_on_claude_code_memory(self):
+        """`memory:` switches on Read, Write and Edit and a notes folder under .claude/, which L3 denies. Role notes
+        come from the retro through `concordia complete` instead (owner's decision, 24 Nov 2026)."""
+        for f in (ENGINE / "agents").glob("*.md"):
+            self.assertNotRegex(f.read_text().split("---")[1], r"(?m)^memory:", f.stem)
+
+    def test_every_role_but_the_judges_can_write_its_artifact(self):
+        """Judging roles hold no Edit or Write (invariant 6); every other role has an output file and the tool to
+        write it. In the first live run the analyst could write its frame only through `memory: project`."""
+        for f in (ENGINE / "agents").glob("*.md"):
+            tools = self.tools(f.stem)
+            can = {"Write", "Edit"} <= set(tools)
+            self.assertEqual(can, f.stem not in ce.JUDGING_ROLES, f.stem)
+            if f.stem in ce.JUDGING_ROLES:
+                self.assertFalse({"Write", "Edit", "NotebookEdit"} & set(tools), f.stem)
 
     def test_no_os_junk_files_in_the_engine(self):
         junk = {".DS_Store", "Thumbs.db", "desktop.ini"}
