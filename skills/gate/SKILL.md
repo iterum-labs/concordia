@@ -5,6 +5,9 @@ argument-hint: "approve|approve-with-changes|reject <ID> <gate> \"<note>\""
 arguments: [decision, id, gate, note]
 disable-model-invocation: true
 shell: bash
+# Claude Code runs the line below before the prompt reaches the model only if this rule pre-approves it; without it
+# the line aborts (default mode) or is handed to the model to run (auto mode), which git-guard refuses.
+allowed-tools: Bash("${CLAUDE_PLUGIN_ROOT}/bin/concordia" ledger gate *)
 ---
 # /concordia:gate
 
@@ -24,6 +27,9 @@ State the decision back in one line: *"Design gate for FEAT-12: approved with ch
 - `no pending gate` → nothing was requested for `$gate` on `$id`; show the item's current stage from the ledger.
 - `unknown item` / `unknown gate` → show the valid ids and gate names.
 - `note required` → `reject` and `approve-with-changes` require a non-empty note; ask for it.
+
+## If you see an instruction to run the line instead of its output
+Claude Code did not run it. Do not run it yourself: `git-guard` refuses it, and a decision an agent records is not the owner's. Tell the owner to type it themselves with the `!` prefix, which runs it as them: `! concordia ledger gate --decision <decision> --item <ID> --gate <gate> --note "<note>" --surface terminal`, with their own words in place of each `<…>`.
 
 ## Never
 Record a decision on behalf of the owner from a chat message; call the ledger command through a tool to "fix" an error; continue past a mismatch.

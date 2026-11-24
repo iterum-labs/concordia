@@ -48,7 +48,7 @@ The engine is a Claude Code plugin named `concordia`, installed once at user sco
 | `bin/concordia` | One CLI used by hooks, skills and CI: `init`, `doctor`, `start`, `status`, `report`, `ledger append \| derive \| verify \| request \| gate`, `cap run <command>`, `profile get \| check \| eval \| next`, `artifact check`, packet evidence, `trace matrix`, `cost`, `upgrade`, and `hook <guard>` (the eight guards are subcommands; the files in `hooks/` are thin wrappers) | Python 3 with PyYAML as the only dependency; one module (`bin/concordia_engine.py`) so every guard is a unit-testable function; the only code in the engine |
 | `repo-template/` | What `/concordia:init` writes into a repo: `.claude/settings.json` fragment, `docs/concordia/` skeleton, `CLAUDE.md` stub, `capabilities.yaml` with fail-closed stubs, the ci, gates and resume workflows, the approvers file, `project.yaml` (owner settings), `CODEOWNERS` lines | Idempotent; `doctor` later diffs the repo against it |
 
-The engine as delivered in v0.1.6 (119 files):
+The engine as delivered in v0.1.7 (119 files):
 
 ```text
 concordia/                                  # the plugin; nothing in it names a stack
@@ -67,7 +67,7 @@ concordia/                                  # the plugin; nothing in it names a 
 ├── templates/         work/ gates/ baseline/              # 26 templates + capabilities.yaml stub; the template is the schema
 ├── bin/               concordia, concordia_engine.py      # Python 3 + PyYAML, one module
 ├── repo-template/                          # what /concordia:init writes into a repo (Layer 2)
-└── tests/             test_engine.py, test_dryrun.py, fixtures/   # 84 tests that build real git repos in temp dirs
+└── tests/             test_engine.py, test_dryrun.py, fixtures/   # 85 tests that build real git repos in temp dirs
 ```
 
 **Versioning and pinning.** The plugin carries a semantic version. `/concordia:init` writes `docs/concordia/engine.lock` with the version and a checksum of the profiles and templates. `doctor` fails on a mismatch, and `/concordia:upgrade` migrates artifacts and rewrites the lock in a commit of its own, so a work item in flight is never silently moved to a different set of gates.
@@ -562,7 +562,7 @@ The engine needs little, and what it needs is checked by `doctor` rather than as
 
 This section is written to be handed to a Claude Code session together with this document. The engine is itself software: build it in its own repository (`concordia-engine`), test-first, in the phases below, one PR per phase with the phase's acceptance criteria as the PR checklist.
 
-**Status at v0.1.6 (24 Nov 2026).** v0.1.4 to v0.1.6 fix what the first live run found (below); v0.1.3 added solo mode (`project.yaml`, see Enforcement); v0.1.2 added `concordia complete` (phase 3's open item); v0.1.1 added the memory adapter (phase 5). **At v0.1.0 (16 Nov 2026)** the engine bundle existed and its 42 tests passed on real git repositories built in temporary directories, including scripted end-to-end dry runs of inception and discovery against the real engine with stub agents; nothing has yet run against live agents. Per phase:
+**Status at v0.1.7 (24 Nov 2026).** v0.1.4 to v0.1.7 fix what the first live run found (below); v0.1.3 added solo mode (`project.yaml`, see Enforcement); v0.1.2 added `concordia complete` (phase 3's open item); v0.1.1 added the memory adapter (phase 5). **At v0.1.0 (16 Nov 2026)** the engine bundle existed and its 42 tests passed on real git repositories built in temporary directories, including scripted end-to-end dry runs of inception and discovery against the real engine with stub agents; nothing has yet run against live agents. Per phase:
 
 | Phase | Delivered | Open |
 | --- | --- | --- |
@@ -595,7 +595,9 @@ It also found three engine bugs: the shell guards counted `2>&1` and a commit tr
 - *Decision (owner, 24 Nov 2026): an escalation is answered like a gate.* The engine hashes `ESCALATION.md` into `escalation.raised`, the owner answers with `/concordia:gate approve|reject <ID> escalation "<note>"` against that hash, and no agent starts in between. Rejected: letting the next gate decision clear it implicitly.
 - An unsized item is budgeted at its profile's default size. `git-guard` read `git commit -F -` beside a push as a force push; force detection now reads only the push's own arguments, case-sensitively, and also catches `+` refspecs and `-uf`.
 
-Five assumptions about the host are listed in the engine README under *Things to verify on your Claude Code version*, each a five-minute check: named skill arguments are substituted before the gate skill's shell line runs; `SubagentStop` input carries `agent_type`, `agent_id` and `agent_transcript_path`; `claude -p --plugin-dir` loads the engine headlessly and its result carries usage; plugin agents ignore frontmatter `hooks`; transcript lines carry `message.usage` and `message.model`.
+**Answering that escalation (v0.1.6).** The owner's `/concordia:gate approve INC-1 escalation …` recorded nothing. Claude Code runs a skill's `` !`…` `` line before the prompt only when the skill's `allowed-tools` pre-approves the command; otherwise the line aborts (default mode) or, as here in auto mode, reaches the model as an instruction to run it, which `git-guard` refuses because no agent may record a decision. Probed on 2.1.331 with a two-skill plugin: a pre-approved line runs in default and auto mode, quoted or not, with named arguments substituted and no `PreToolUse` hook called. Since v0.1.7 the gate skill pre-approves exactly `"${CLAUDE_PLUGIN_ROOT}/bin/concordia" ledger gate *`. `git-guard` still refuses the same command from any agent, so the rule grants nothing to the model. If the line is ever handed over anyway, the skill tells the lead to have the owner type it with the `!` prefix.
+
+Five assumptions about the host are listed in the engine README under *Host assumptions still to verify*, each a five-minute check: `SubagentStop` input carries `agent_type`, `agent_id` and `agent_transcript_path`; `claude -p --plugin-dir` loads the engine headlessly and its result carries usage; plugin agents ignore frontmatter `hooks`; transcript lines carry `message.usage` and `message.model`; an agent that lists `mcp__memory__*` tools still loads without the server. A sixth was settled by the first live run (below): a skill's shell line runs before the prompt, with named arguments substituted and no `PreToolUse` hook, only when the skill's `allowed-tools` pre-approves the command.
 
 ### Ground rules for the build
 

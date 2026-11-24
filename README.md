@@ -127,9 +127,9 @@ gate decision, and in a terminal session every push and merge is a prompt you co
 
 ## Install and first run
 
-Concordia is pre-release. Its 84 tests pass, including scripted end-to-end runs of inception and discovery in which
+Concordia is pre-release. Its 85 tests pass, including scripted end-to-end runs of inception and discovery in which
 the real engine drives stub agents. The first run with live agents, an inception on v0.1.3, stopped at its first
-stage; v0.1.4 to v0.1.6 fix what it found (see [Host behaviour found in the first live run](#host-behaviour-found-in-the-first-live-run)).
+stage; v0.1.4 to v0.1.7 fix what it found (see [Host behaviour found in the first live run](#host-behaviour-found-in-the-first-live-run)).
 Treat the steps below as a trial.
 
 ```bash
@@ -213,7 +213,7 @@ cannot be requested while one of its required facts (`verify_pass`, `review_clea
 
 ## Host behaviour found in the first live run
 
-These differed from what the engine assumed, and v0.1.4 to v0.1.6 adapt to them.
+These differed from what the engine assumed, and v0.1.4 to v0.1.7 adapt to them.
 
 - **Agent allowlists use scoped names.** A session agent started with `--agent` matches plugin agents in its
   `Agent(...)` allowlist only by their plugin-scoped names. With bare names (`Agent(analyst, …)`) the lead had no
@@ -228,6 +228,11 @@ These differed from what the engine assumed, and v0.1.4 to v0.1.6 adapt to them.
   Edit, and keep the notes under `.claude/agent-memory/concordia-<role>/`, which the engine's own settings deny. Since
   v0.1.5 no role sets it. The retro proposes role notes, you approve them in the PR, `concordia complete` writes
   them, and the lead names a role's notes file in its brief.
+- **A skill's shell line runs only if the skill pre-approves it.** Claude Code runs a `` !`…` `` line before the
+  skill reaches the model, with named arguments substituted and without `PreToolUse` hooks, but only when the
+  skill's `allowed-tools` allows the command. Otherwise the line aborts (default mode) or is handed to the model to
+  run (auto mode), and `git-guard` refuses it, as it refuses every agent that tries to record a decision. In the run,
+  the owner's `/concordia:gate` therefore recorded nothing. Since v0.1.7 the gate skill pre-approves its one command.
 - **Internal forks stop like subagents.** Claude Code's away summary fires `SubagentStop` with no agent type and no
   transcript on disk. `cost-meter` recorded it as unmetered, and `budget-guard` then crashed on that record and
   refused every agent. Since v0.1.6 `cost-meter` skips such forks, and every reader treats `unknown` as unmetered.
@@ -256,16 +261,14 @@ all fixed in v0.1.6:
 The engine relies on these behaviours of Claude Code. Each is a short check on a current version, and the first
 live run will confirm them.
 
-1. Plugin skills are invoked as `/concordia:<name>`, and named skill arguments are substituted before the shell
-   line in `skills/gate/SKILL.md` runs.
-2. `SubagentStop` input carries `agent_type`, `agent_id` and `agent_transcript_path`; `PreToolUse` input carries
+1. `SubagentStop` input carries `agent_type`, `agent_id` and `agent_transcript_path`; `PreToolUse` input carries
    `cwd`.
-3. `claude -p … --plugin-dir <dir>` loads the engine in `concordia-resume.yml`, and its JSON result carries `usage`,
+2. `claude -p … --plugin-dir <dir>` loads the engine in `concordia-resume.yml`, and its JSON result carries `usage`,
    `duration_ms` and `total_cost_usd`.
-4. Plugin agents ignore the frontmatter fields `hooks`, `permissionMode` and `mcpServers`; the engine relies on
+3. Plugin agents ignore the frontmatter fields `hooks`, `permissionMode` and `mcpServers`; the engine relies on
    plugin hooks instead.
-5. Transcript lines carry `message.usage` and `message.model`.
-6. An agent whose tool list names `mcp__memory__*` tools still loads when the memory server is absent, and the `env`
+4. Transcript lines carry `message.usage` and `message.model`.
+5. An agent whose tool list names `mcp__memory__*` tools still loads when the memory server is absent, and the `env`
    block of the project's settings reaches the memory server's hooks.
 
 ## Not yet built
@@ -295,7 +298,7 @@ docs/design.md               the design: the authority on names, stages, gates a
 ## Tests
 
 ```bash
-python3 -m unittest discover -s tests -v              # 84 tests, about 25 s
+python3 -m unittest discover -s tests -v              # 85 tests, about 25 s
 python3 tests/dryrun.py inception -v                  # one dry run, step by step
 python3 tests/dryrun.py discovery --keep /tmp/disc    # keep the finished repository to inspect
 ```
