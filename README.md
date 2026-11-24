@@ -127,9 +127,9 @@ gate decision, and in a terminal session every push and merge is a prompt you co
 
 ## Install and first run
 
-Concordia is pre-release. Its 78 tests pass, including scripted end-to-end runs of inception and discovery in which
+Concordia is pre-release. Its 84 tests pass, including scripted end-to-end runs of inception and discovery in which
 the real engine drives stub agents. The first run with live agents, an inception on v0.1.3, stopped at its first
-stage; v0.1.4 and v0.1.5 fix what it found (see [Host behaviour found in the first live run](#host-behaviour-found-in-the-first-live-run)).
+stage; v0.1.4 to v0.1.6 fix what it found (see [Host behaviour found in the first live run](#host-behaviour-found-in-the-first-live-run)).
 Treat the steps below as a trial.
 
 ```bash
@@ -183,7 +183,7 @@ The slash commands, the hooks and the agents all work through this CLI.
 | Hook | Runs on | Holds |
 | --- | --- | --- |
 | `gate-guard` | Starting an agent | The role belongs to the current stage; the gate before it is approved with a matching packet hash; build stages need a green `doctor`; loop and rejection budgets |
-| `budget-guard` | Starting an agent | Spend so far plus the stage's expected cost stays within the item's budget, else the budget gate |
+| `budget-guard` | Starting an agent | Spend so far plus the stage's expected cost stays within the item's budget, else the budget gate. Budgets count input, output and cache writes; cache reads are reported, not budgeted |
 | `git-guard` | Bash | No push to the default branch, no force, no `--no-verify`, no hard reset; the ledger is append-only; no agent records a gate decision; CI-only capabilities refused |
 | `path-guard` | Edit, Write, Read | Protected paths and secrets; the baseline is writable only by the entry kinds; each stage writes only its own outputs; the roles that shape and learn write only under `docs/concordia/`; no agent, the lead included, edits a judge's output; parallel builders stay inside their file sets |
 | `artifact-guard` | A subagent stops | A judging role's final message is written into its section of the review file, the verification file, or `evidence/`; then what the role produced passes `artifact check` |
@@ -213,7 +213,7 @@ cannot be requested while one of its required facts (`verify_pass`, `review_clea
 
 ## Host behaviour found in the first live run
 
-These differed from what the engine assumed, and v0.1.4 and v0.1.5 adapt to them.
+These differed from what the engine assumed, and v0.1.4 to v0.1.6 adapt to them.
 
 - **Agent allowlists use scoped names.** A session agent started with `--agent` matches plugin agents in its
   `Agent(...)` allowlist only by their plugin-scoped names. With bare names (`Agent(analyst, …)`) the lead had no
@@ -228,15 +228,28 @@ These differed from what the engine assumed, and v0.1.4 and v0.1.5 adapt to them
   Edit, and keep the notes under `.claude/agent-memory/concordia-<role>/`, which the engine's own settings deny. Since
   v0.1.5 no role sets it. The retro proposes role notes, you approve them in the PR, `concordia complete` writes
   them, and the lead names a role's notes file in its brief.
+- **Internal forks stop like subagents.** Claude Code's away summary fires `SubagentStop` with no agent type and no
+  transcript on disk. `cost-meter` recorded it as unmetered, and `budget-guard` then crashed on that record and
+  refused every agent. Since v0.1.6 `cost-meter` skips such forks, and every reader treats `unknown` as unmetered.
+- **Cache reads dwarf everything else.** Every request re-reads the whole cached context, so a long lead session
+  used 7.6M cache-read tokens before the first agent ran. Since v0.1.6 budgets count input, output and cache
+  writes; cache reads are still recorded and priced.
 
 The run also found three engine bugs, fixed in v0.1.4: the shell guards counted `2>&1` and the `<email>` of a
 commit trailer as writes, so `init` could not commit `project.yaml` and the lead could not read a ledger; `git push
 -u origin main` passed the default-branch guard; and `doctor` counted its own previous output as uncommitted work.
 It also showed that ten roles had an output file and no Write tool: seven had been writing only through `memory`,
-the verifier and the release-manager only through the shell, and the planner could not write at all. Since v0.1.5 every role that does not judge lists Write
-and Edit (`path-guard` keeps the analyst, architect, security-architect, planner and retro-analyst inside
-`docs/concordia/`). The four judging roles still have neither: each ends with its verdict as its final message,
-and `artifact-guard` writes it.
+the verifier and the release-manager only through the shell, and the planner could not write at all. Since v0.1.5
+every role that does not judge lists Write and Edit (`path-guard` keeps the analyst, architect, security-architect,
+planner and retro-analyst inside `docs/concordia/`). The four judging roles still have neither: each ends with its
+verdict as its final message, and `artifact-guard` writes it. Resumed on v0.1.5, the run hit four more problems,
+all fixed in v0.1.6:
+
+- Nothing could clear an escalation. You now answer one like a gate, against the hash of `ESCALATION.md`:
+  `/concordia:gate approve|reject <ID> escalation "<note>"`. No agent starts until you have answered.
+- An item whose size was not yet computed was budgeted as M, though inception defaults to L.
+- `git commit -F -` beside a push read as a force push.
+- The expected cost of a stage mixed kinds of work and counted each agent's stop as a separate sample.
 
 ## Host assumptions still to verify
 
@@ -282,7 +295,7 @@ docs/design.md               the design: the authority on names, stages, gates a
 ## Tests
 
 ```bash
-python3 -m unittest discover -s tests -v              # 78 tests, about 25 s
+python3 -m unittest discover -s tests -v              # 84 tests, about 25 s
 python3 tests/dryrun.py inception -v                  # one dry run, step by step
 python3 tests/dryrun.py discovery --keep /tmp/disc    # keep the finished repository to inspect
 ```

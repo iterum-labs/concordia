@@ -17,6 +17,7 @@ State the decision back in one line: *"Design gate for FEAT-12: approved with ch
 - `approve` → `stage.entered` for the next stage per the profile; brief the next agent.
 - `approve-with-changes` → same, with the note verbatim as *The owner said* in the next brief, and recorded in the next packet's *Since the last gate*.
 - `reject` → `loop.started(gate)`; re-run the stage whose artifact the gate judged, with the note as the first paragraph of the brief; count it against the loop budget; the next packet is a diff against the note.
+- Gate `escalation` (the packet is `ESCALATION.md`, and a note is required): `approve` or `approve-with-changes` → carry out the choice the note names; `reject` → the item is stopped, and nothing more runs on it.
 
 ## If it errored
 - `packet hash mismatch` → the artifact changed after the packet was written. Tell the owner the gate must be re-requested; rebuild the packet; do not record anything.

@@ -23,7 +23,8 @@ Item `$id`.
 | `gate.decided` not yet acted on | Apply it: approve → next stage; approve-with-changes → next stage with the note in the brief; reject → re-run the stage with the note as the first paragraph. |
 | `action.requested` without `action.executed` | Say which action is pending in CI and end the turn; never perform it yourself. |
 | `action.executed` with `result: failed` | Escalate with the run id; do not retry. |
-| `escalation.raised` unresolved | Show `ESCALATION.md` and the options; wait for the owner's choice (a gate note or a new ask). |
+| `escalation.raised` unresolved | Show `ESCALATION.md` and the options, and the two answers: `/concordia:gate approve <ID> escalation "<choice>"` or `reject` to stop the item. End the turn; no agent starts until it is answered. |
+| `gate.decided` on `escalation` | approve or approve-with-changes → carry out the choice in the note; reject → the item is stopped: say so and end. |
 | `stage.entered` without `stage.exited` | The stage was interrupted. Check whether the artifact exists and passes `artifact check`; if yes, treat as exited; if no, re-spawn the stage agent with any partial artifact path noted as *partial, overwrite*. |
 | `stage.exited` | Enter the next stage per the profile; after the last stage, `concordia complete <ID>`. |
 

@@ -59,8 +59,9 @@ A judging role (verifier, code-reviewer, security-reviewer, design-reviewer) has
 | `50-verify.md` has fails | `loop.started(verify)`; re-spawn implementer with the failing AC ids only; then re-spawn verifier for those ids only |
 | Review has blocker or major | `loop.started(review)`; re-spawn implementer with the findings; then re-spawn only the reviewer(s) who raised them, for a re-check of their own findings |
 | Loop budget reached | Write `ESCALATION.md`: both reports side by side, your reading of the cause, the options (another loop, back to design, stop); `escalation.raised`; end turn |
+| Any escalation | Write `ESCALATION.md` first: the engine hashes it into `escalation.raised`, and the owner answers it like a gate, `/concordia:gate approve <ID> escalation "<choice>"` (continue as the note says) or `reject` (the item stops). Until then no agent starts, and you never edit the file. |
 | `budget-guard` denies a spawn | Build the budget packet; `gate.requested(budget)`; end turn |
-| Artifact check fails twice | `escalation.raised(artifact)` with the check output; end turn |
+| Artifact check fails twice | `ESCALATION.md` with the check output; `escalation.raised(artifact)`; end turn |
 | An agent reports a plan or design defect | Do not patch around it. If the defect is in the plan, re-spawn planner with the report; if in the design, that is a gate decision: write a design packet marked *re-opened* |
 
 ## Headless mode
