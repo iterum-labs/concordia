@@ -23,6 +23,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 from pathlib import Path
@@ -34,7 +35,7 @@ except ImportError:  # pragma: no cover
     sys.stderr.write("concordia: PyYAML is required (pip install pyyaml)\n")
     sys.exit(1)
 
-ENGINE_VERSION = "0.1.1"
+ENGINE_VERSION = "0.1.2"
 STAGES = ["frame", "design", "plan", "build", "verify", "review", "release", "learn"]
 KINDS = ["feature", "bugfix", "refactor", "spike", "hotfix", "chore", "inception", "discovery"]
 PREFIX = {"feature": "FEAT", "bugfix": "BUG", "refactor": "REF", "spike": "SPK", "hotfix": "HOT",
@@ -323,6 +324,11 @@ def profile_check(engine: Engine, kind: str) -> list[str]:
             problems.append("merge gate must require review_clean unless review_post_hoc: true and on_complete creates a follow-up item")
         if gates["merge"].get("review_post_hoc") and not any(a.get("action") == "create_item" for a in p.get("on_complete", [])):
             problems.append("review_post_hoc requires an on_complete create_item action")
+    for act in p.get("on_complete") or []:
+        if act.get("action") not in COMPLETE_ACTIONS:
+            problems.append(f"on_complete: unknown action {act.get('action')}")
+        elif act["action"] in ("create_item", "create_items_from_backlog") and act.get("kind") not in KINDS:
+            problems.append(f"on_complete.{act['action']}: kind must be one of the kinds")
     if "deploy" in gates and "staging_smoke_pass" not in gates["deploy"].get("requires", []):
         problems.append("deploy gate must require staging_smoke_pass")
     if gates.get("budget", {}).get("when") != "engine":
@@ -494,7 +500,7 @@ def derive(repo: Repo, item: str) -> dict:
         elif e == "escalation.raised":
             st["escalation"] = {"reason": d.get("reason"), "at": ev["ts"]}
         elif e == "action.requested":
-            st["pending_actions"].append({"action": d["action"], "at": ev["ts"], "seq": ev["seq"]})
+            st["pending_actions"].append({**{k: v for k, v in d.items() if k != "action"}, "action": d["action"], "at": ev["ts"], "seq": ev["seq"]})
         elif e == "action.executed":
             st["pending_actions"] = [a for a in st["pending_actions"] if a["action"] != d["action"]]
         elif e == "stage.cost":
@@ -673,6 +679,8 @@ def memory_settings_env(engine: Engine, existing: dict) -> dict:
     tokens = cfg.get("briefing_tokens") or {}
     if tokens and "AGENT_MEMORY_BRIEFING_TOKENS" not in env:
         env["AGENT_MEMORY_BRIEFING_TOKENS"] = ",".join(f"{r if r == '*' else 'concordia:' + r}={n}" for r, n in tokens.items())
+    if cfg.get("item_file") and "AGENT_MEMORY_ITEM_FILE" not in env:
+        env["AGENT_MEMORY_ITEM_FILE"] = cfg["item_file"]
     return env
 
 
@@ -1295,6 +1303,8 @@ def doctor(repo: Repo, quick: bool = False) -> dict:
     co_text = co.read_text(encoding="utf-8") if co.exists() else ""
     need = [".claude/", "docs/concordia/baseline/", ".github/workflows/"]
     add("Protected paths covered by CODEOWNERS", all(n in co_text for n in need), "missing: " + ", ".join(n for n in need if n not in co_text) if co_text else "no CODEOWNERS")
+    unfilled = [f for f in OWNER_FILES if "{{owner}}" in ((repo.root / f).read_text(encoding="utf-8") if (repo.root / f).exists() else "")]
+    add("Gate approver named", not unfilled, f"replace {{{{owner}}}} with a GitHub login in {', '.join(unfilled)}" if unfilled else "")
     if quick or not shutil.which("gh"):
         add("Branch protection: required check + review", None, "gh not available or --quick; verify in GitHub settings")
     elif not git(repo.root, "remote", "get-url", "origin"):
@@ -1360,8 +1370,25 @@ def doctor(repo: Repo, quick: bool = False) -> dict:
 
 
 # ----------------------------------------------------------------------------- init / start / status / report
+OWNER_FILES = (".github/CODEOWNERS", "docs/concordia/baseline/approvers")
+
+
+def owner_login(repo: Repo) -> str | None:
+    """The GitHub login init writes as gate approver and code owner: CONCORDIA_OWNER, else the authenticated `gh`
+    user, else the owner in the origin remote's URL. None when none of them is known."""
+    if os.environ.get("CONCORDIA_OWNER"):
+        return os.environ["CONCORDIA_OWNER"].strip().lstrip("@") or None
+    if shutil.which("gh") and os.environ.get("CONCORDIA_CI") != "1":
+        cp = sh(["gh", "api", "user", "--jq", ".login"], cwd=repo.root, timeout=15)
+        if cp.returncode == 0 and re.fullmatch(r"[A-Za-z0-9-]+", cp.stdout.strip()):
+            return cp.stdout.strip()
+    m = re.search(r"github\.com[:/]([A-Za-z0-9-]+)/", git(repo.root, "config", "--get", "remote.origin.url") or "")
+    return m.group(1) if m else None
+
+
 def cmd_init(repo: Repo, force_settings: bool = False) -> list[str]:
     src = repo.engine.root / "repo-template"
+    owner = owner_login(repo)
     written, skipped, merged = [], [], []
     for p in src.rglob("*"):
         if p.is_dir():
@@ -1404,7 +1431,10 @@ def cmd_init(repo: Repo, force_settings: bool = False) -> list[str]:
             skipped.append(rel.as_posix())
             continue
         dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(p, dst)
+        if rel.as_posix() in OWNER_FILES and owner:
+            dst.write_text(p.read_text(encoding="utf-8").replace("{{owner}}", owner), encoding="utf-8")
+        else:
+            shutil.copy2(p, dst)
         written.append(rel.as_posix())
     for name in ("charter.md", "architecture.md", "security.md", "conventions.md", "quality-bar.md", "backlog.md"):
         dst = repo.baseline / name
@@ -1421,7 +1451,8 @@ def cmd_init(repo: Repo, force_settings: bool = False) -> list[str]:
     return [f"written: {w}" for w in written] + [f"merged: {m}" for m in merged] + [f"skipped (exists): {s}" for s in skipped]
 
 
-def cmd_start(repo: Repo, kind: str, item: str, ask: str, size: str = "auto", parent: str | None = None) -> Path:
+def cmd_start(repo: Repo, kind: str, item: str, ask: str, size: str = "auto", parent: str | None = None,
+              make_current: bool = True) -> Path:
     if kind not in KINDS:
         raise UserError(f"unknown kind {kind}")
     if not re.fullmatch(rf"{PREFIX[kind]}-\d+", item):
@@ -1442,8 +1473,252 @@ def cmd_start(repo: Repo, kind: str, item: str, ask: str, size: str = "auto", pa
                                  .replace("{{date}}", now()[:10]).replace("{{ask}}", ask.strip()), encoding="utf-8")
     ledger_append(repo, item, "item.created", {"kind": kind, "size": None if size == "auto" else size, "ask_sha": sha256_text(ask),
                                                 "engine_version": repo.engine.version, "parent": parent})
-    repo.set_current(item)
+    if make_current:
+        repo.set_current(item)
     return d
+
+
+# ----------------------------------------------------------------------------- completion (on_complete)
+# What a profile may ask for after its last stage. Engine-side actions write only what a gate already approved and
+# record where it came from; actions that touch the remote become action.requested, which CI (or the owner) executes.
+COMPLETE_ACTIONS = {"promote_frame_to_charter", "seed_memories", "create_items_from_backlog", "create_item",
+                    "merge_adr_to_baseline", "close_pr", "archive_branch", "tag"}
+REQUESTED_ACTIONS = {"close_pr": "close-pr", "archive_branch": "archive-branch", "tag": "tag"}
+CLOSED_BACKLOG = ("done", "parked", "dropped", "cancelled", "superseded")
+
+
+def last_decision(repo: Repo, item: str, gate: str) -> dict | None:
+    return next((e for e in reversed(ledger_read(repo, item)) if e["event"] == "gate.decided" and e["data"].get("gate") == gate), None)
+
+
+def _approved(ev: dict | None) -> bool:
+    return bool(ev) and str(ev["data"].get("decision", "")).startswith("approve")
+
+
+def replace_section_body(md: str, heading: str, body: str) -> str:
+    """Replace the body of the first `## heading` (exact, case-insensitive) up to the next heading of the same or a
+    higher level. Comments inside the old body go with it; the rest of the document is kept byte for byte."""
+    lines = md.splitlines()
+    start = level = None
+    for i, line in enumerate(lines):
+        m = re.match(r"^(#{1,6})\s+(.+?)\s*$", line)
+        if m and m.group(2).strip().lower() == heading.lower():
+            start, level = i, len(m.group(1))
+            break
+    if start is None:
+        raise UserError(f"template has no section '{heading}'")
+    end = len(lines)
+    for j in range(start + 1, len(lines)):
+        m = re.match(r"^(#{1,6})\s+", lines[j])
+        if m and len(m.group(1)) <= level:
+            end = j
+            break
+    return "\n".join(lines[: start + 1] + ["", body.strip(), ""] + lines[end:]) + "\n"
+
+
+def charter_from_frame(repo: Repo, item: str, baseline_ev: dict) -> str:
+    """The inception frame the owner approved, rendered into the charter template. Sections are copied, never
+    rewritten; Environments and ownership comes from the frame's ownership table and capabilities.yaml."""
+    frame = repo.artifact(item, "10-frame.md")
+    md = (repo.engine.root / "templates" / "baseline" / "charter.md").read_text(encoding="utf-8")
+    date = baseline_ev["ts"][:10]
+    md = md.replace("{{date}}", date).replace("{{ledger ref}}", f"`{baseline_ev['hash'][:12]}` · **Promoted from:** {item}/10-frame.md")
+    for h in ("Vision", "Users", "Horizon", "Non-goals", "Constraints", "Success metrics"):
+        md = replace_section_body(md, h, section(frame, h).strip() or "_not stated in the frame_")
+    own = [(col(r, "role").lower(), col(r, "person")) for r in rows(table_under(frame, "On call and ownership"))]
+    who = lambda word: next((p for role, p in own if word in role and _filled(p)), "unknown")  # noqa: E731
+    envs = repo.capabilities.get("environments") or {}
+    env_url = lambda name: (envs.get(name) or {}).get("url") or "none"  # noqa: E731
+    table = ["| Role | Person or system |", "| --- | --- |",
+             f"| Gate approver(s) | {who('approver')} |",
+             f"| Production deploy reviewer | {who('deploy')} |",
+             f"| On call | {who('on call')} |",
+             f"| Staging | {env_url('staging')} |", f"| Production | {env_url('production')} |"]
+    md = replace_section_body(md, "Environments and ownership", "\n".join(table))
+    md = replace_section_body(md, "Change log", "\n".join(["| Date | Proposal | Change |", "| --- | --- | --- |",
+                                                           f"| {date} | {item} | promoted from the inception frame at the baseline gate |"]))
+    return md
+
+
+def _next_item_id(repo: Repo, kind: str, taken: set[str]) -> str:
+    """The next free id of a kind: past every existing item and every id the backlog reserves."""
+    backlog = (repo.baseline / "backlog.md").read_text(encoding="utf-8") if (repo.baseline / "backlog.md").exists() else ""
+    used = set(repo.items()) | taken | set(re.findall(rf"\b{PREFIX[kind]}-\d+\b", strip_comments(backlog)))
+    n = max([int(i.split("-")[1]) for i in used if re.fullmatch(rf"{PREFIX[kind]}-\d+", i)] + [0])
+    return f"{PREFIX[kind]}-{n + 1}"
+
+
+def _roster(repo: Repo) -> set[str]:
+    return {p.stem for p in (repo.engine.root / "agents").glob("*.md")}
+
+
+def complete_plan(repo: Repo, item: str) -> list[dict]:
+    """Everything `concordia complete` will do, computed and checked before anything is written. Raises with every
+    problem at once; a plan that comes back is executable as it stands."""
+    events = ledger_read(repo, item)
+    if not any(e["event"] == "item.created" for e in events):
+        raise UserError(f"unknown item {item}")
+    st = derive(repo, item)
+    if st["completed"]:
+        raise UserError(f"{item} is already completed")
+    kind = st.get("kind")
+    if kind not in KINDS:
+        raise UserError(f"{item} has unknown kind {kind}")
+    prof = repo.engine.profile(kind)
+    facts = conditions(repo, item)
+    problems = []
+    stages = active_stages(prof, facts)
+    last = stages[-1]["name"] if stages else None
+    if (st["stage"], st["stage_status"]) != (last, "exited"):
+        problems.append(f"the last stage ({last}) has not exited; the item is at {st['stage'] or 'no stage'} ({st['stage_status'] or 'not started'})")
+    if st["pending_gate"]:
+        problems.append(f"gate {st['pending_gate']['gate']} is waiting for a decision")
+    if st["pending_actions"]:
+        problems.append("actions are waiting for CI: " + ", ".join(a["action"] for a in st["pending_actions"]))
+    if st["escalation"]:
+        problems.append(f"escalation unresolved: {st['escalation']['reason']}")
+    plan: list[dict] = []
+    taken: set[str] = set()
+    for act in prof.get("on_complete") or []:
+        name = act.get("action")
+        if name not in COMPLETE_ACTIONS:
+            problems.append(f"on_complete: unknown action {name}")
+            continue
+        if name == "promote_frame_to_charter":
+            fr, bl = last_decision(repo, item, "frame"), last_decision(repo, item, "baseline")
+            reentered = fr and any(e["event"] == "stage.entered" and e["data"].get("stage") == "frame" and e["seq"] > fr["seq"] for e in events)
+            if not _approved(fr) or reentered:
+                problems.append("promote_frame_to_charter: the frame as it stands has no approved frame gate")
+            elif not _approved(bl):
+                problems.append("promote_frame_to_charter: the baseline gate is not approved")
+            else:
+                text = charter_from_frame(repo, item, bl)
+                with tempfile.TemporaryDirectory() as td:
+                    tmp = Path(td) / "charter.md"
+                    tmp.write_text(text, encoding="utf-8")
+                    problems += [f"promote_frame_to_charter: charter would fail its check: {p}" for p in artifact_check(repo, tmp)]
+                plan.append({"action": name, "write": "docs/concordia/baseline/charter.md", "text": text,
+                             "from": f"{item}/10-frame.md", "frame_sha": sha256_text(repo.artifact(item, "10-frame.md")),
+                             "frame_gate": fr["hash"][:12], "baseline_gate": bl["hash"][:12]})
+        elif name == "seed_memories":
+            roster, notes = _roster(repo), []
+            for r in rows(table_under(repo.artifact(item, "80-learn.md"), "Memory promotions")):
+                m = re.search(r"`?([a-z-]+)/MEMORY\.md`?", col(r, "to"))
+                note = col(r, "note").strip()
+                if not m or not note or "<role>" in col(r, "to"):
+                    continue
+                if m.group(1) not in roster:
+                    problems.append(f"seed_memories: {m.group(1)} is not a role in the roster")
+                    continue
+                notes.append({"role": m.group(1), "note": note})
+            plan.append({"action": name, "notes": notes})
+        elif name == "create_items_from_backlog":
+            new_kind = act.get("kind", "chore")
+            backlog = (repo.baseline / "backlog.md").read_text(encoding="utf-8") if (repo.baseline / "backlog.md").exists() else ""
+            items = []
+            for r in rows(table_under(backlog, "Backlog")):
+                iid, k = col(r, "id").strip("` "), col(r, "kind").strip().lower()
+                if k != new_kind or not re.fullmatch(rf"{PREFIX[new_kind]}-\d+", iid):
+                    continue
+                if col(r, "status").strip().lower() in CLOSED_BACKLOG or repo.item_dir(iid).exists():
+                    continue
+                size = col(r, "size").strip().upper()[:1]
+                ask = f"{col(r, 'title')}. Why now: {col(r, 'why now')}. From the backlog accepted at {item}'s baseline gate."
+                items.append({"id": iid, "kind": new_kind, "size": size if size in ("S", "M", "L") else "auto", "ask": ask})
+                taken.add(iid)
+            plan.append({"action": name, "items": items})
+        elif name == "create_item":
+            new_kind = act.get("kind")
+            if new_kind not in KINDS:
+                problems.append(f"create_item: unknown kind {new_kind}")
+                continue
+            iid = _next_item_id(repo, new_kind, taken)
+            taken.add(iid)
+            note = str(act.get("note", "")).replace("{id}", item)
+            src = act.get("ask_from")
+            body = strip_comments(repo.artifact(item, src)).strip() if src else ""
+            body = re.sub(r"\n{3,}", "\n\n", body)
+            ask = note + (f"\n\nFrom {item}/{src}:\n\n{body[:4000]}" if body else "")
+            plan.append({"action": name, "items": [{"id": iid, "kind": new_kind, "size": "auto", "ask": ask,
+                                                    "parent": str(act.get("parent", "{id}")).replace("{id}", item)}]})
+        elif name == "merge_adr_to_baseline":
+            dec = last_decision(repo, item, "decision")
+            adrs = sorted((repo.item_dir(item) / "adr").glob("ADR-*.md"))
+            if not _approved(dec):
+                problems.append("merge_adr_to_baseline: the decision gate is not approved")
+                continue
+            if not adrs:
+                problems.append("merge_adr_to_baseline: the item has no adr/ADR-*.md")
+                continue
+            existing = [int(m.group(1)) for p in (repo.baseline / "adr").glob("ADR-*.md") if (m := re.match(r"ADR-(\d+)", p.name))]
+            n, writes = max(existing + [0]), []
+            for p in adrs:
+                n += 1
+                num = f"{n:03d}"
+                text = re.sub(r"^# ADR-[0-9n{}]+", f"# ADR-{num}", p.read_text(encoding="utf-8"), count=1, flags=re.M)
+                text = re.sub(r"\*\*Status:\*\*[^\n·]*", "**Status:** accepted ", text, count=1)
+                text = text.rstrip("\n") + (f"\n\n<!-- Accepted at the decision gate of {item} (event {dec['hash'][:12]},"
+                                            f" {dec['data'].get('decision')}); merged by concordia complete from {item}/adr/{p.name}. -->\n")
+                writes.append({"write": f"docs/concordia/baseline/adr/{re.sub(r'^ADR-[^-.]+', f'ADR-{num}', p.name)}", "text": text,
+                               "from": f"{item}/adr/{p.name}"})
+            plan.append({"action": name, "files": writes, "decision_gate": dec["hash"][:12]})
+        else:
+            data = {"action": REQUESTED_ACTIONS[name], "on_complete": True}
+            data.update({k: v for k, v in act.items() if k != "action"})
+            plan.append({"action": name, "request": data})
+    allowed = (read_json(repo.docs / "readiness.json", {}) or {}).get("allowed_kinds")
+    for kind_ in sorted({i["kind"] for a in plan for i in a.get("items", [])}):
+        if allowed is not None and kind_ not in allowed:
+            problems.append(f"new {kind_} items are not allowed by readiness (allowed: {', '.join(allowed) or 'none'}); run doctor first")
+    if problems:
+        raise UserError(f"{item} cannot complete:\n  " + "\n  ".join(problems))
+    return plan
+
+
+def complete(repo: Repo, item: str, dry_run: bool = False) -> dict:
+    """Run the profile's on_complete actions, then append item.completed with what each one did. Writes files and
+    ledger events; commits and pushes nothing (the lead commits, and remote actions go to CI as action.requested)."""
+    plan = complete_plan(repo, item)
+    results = []
+    for a in plan:
+        r = {"action": a["action"]}
+        if a["action"] == "promote_frame_to_charter":
+            r.update(path=a["write"], frame_sha=a["frame_sha"], frame_gate=a["frame_gate"], baseline_gate=a["baseline_gate"])
+            if not dry_run:
+                (repo.root / a["write"]).write_text(a["text"], encoding="utf-8")
+        elif a["action"] == "seed_memories":
+            seeded = []
+            for n in a["notes"]:
+                p = repo.root / ".claude" / "agent-memory" / n["role"] / "MEMORY.md"
+                have = p.read_text(encoding="utf-8") if p.exists() else ""
+                if n["note"] in have:
+                    continue
+                seeded.append(n)
+                if not dry_run:
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    head = "" if have else f"# {n['role']} notes\n"
+                    p.write_text(have + head + ("\n" if have and not have.endswith("\n") else "") + f"- {n['note']} (from {item})\n", encoding="utf-8")
+            r.update(seeded=[f"{n['role']}: {n['note']}" for n in seeded])
+        elif a["action"] in ("create_items_from_backlog", "create_item"):
+            r.update(items=[i["id"] for i in a["items"]])
+            if not dry_run:
+                for i in a["items"]:
+                    cmd_start(repo, i["kind"], i["id"], i["ask"], i["size"], parent=i.get("parent", item), make_current=False)
+        elif a["action"] == "merge_adr_to_baseline":
+            r.update(files=[f["write"] for f in a["files"]], decision_gate=a["decision_gate"])
+            if not dry_run:
+                for f in a["files"]:
+                    p = repo.root / f["write"]
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_text(f["text"], encoding="utf-8")
+        else:
+            r.update(requested=a["request"]["action"])
+            if not dry_run:
+                ledger_append(repo, item, "action.requested", a["request"])
+        results.append(r)
+    if not dry_run:
+        ledger_append(repo, item, "item.completed", {"actions": results})
+    return {"item": item, "dry_run": dry_run, "actions": results}
 
 
 def status(repo: Repo) -> list[dict]:
@@ -1457,7 +1732,7 @@ def status(repo: Repo) -> list[dict]:
             prof = {"stages": [], "gates": {}}
         budget = repo.quality_bar_budget(kind, st.get("size") or "M")["per_item"] if kind in KINDS else 0
         if st["completed"]:
-            waiting = "—"
+            waiting = f"ci: {st['pending_actions'][0]['action']}" if st["pending_actions"] else "—"
         elif st["escalation"]:
             waiting = "escalation"
         elif st["pending_gate"]:
@@ -1470,7 +1745,8 @@ def status(repo: Repo) -> list[dict]:
         else:
             waiting = "lead: next stage"
         cost = cost_summary(repo, item)
-        out.append({"id": item, "kind": kind, "size": st.get("size") or "auto", "stage": st.get("stage") or "—",
+        out.append({"id": item, "kind": kind, "size": st.get("size") or (computed_size(repo, item) if kind in KINDS else "auto"),
+                    "stage": "done" if st["completed"] else (st.get("stage") or "—"),
                     "waiting": waiting, "loops": f"{st['loops'].get('verify_to_build', 0)}/{st['loops'].get('review_to_build', 0)}",
                     "tokens": cost["tokens"], "usd": cost["usd"], "budget_pct": round(100 * cost["tokens"] / budget) if budget else 0,
                     "completed": st["completed"]})
@@ -1482,11 +1758,12 @@ def status(repo: Repo) -> list[dict]:
 def report(repo: Repo, item: str) -> dict:
     events = ledger_read(repo, item)
     st = derive(repo, item)
-    timeline, open_stage = [], {}
+    timeline, open_stage, attempts = [], {}, {}
     for ev in events:
         d = ev["data"]
         if ev["event"] == "stage.entered":
-            open_stage = {"stage": d["stage"], "started": ev["ts"], "attempt": st["attempt"].get(d["stage"], 1)}
+            attempts[d["stage"]] = attempts.get(d["stage"], 0) + 1
+            open_stage = {"stage": d["stage"], "started": ev["ts"], "attempt": attempts[d["stage"]]}
         elif ev["event"] == "stage.exited" and open_stage:
             try:
                 dur = int((_dt.datetime.fromisoformat(ev["ts"]) - _dt.datetime.fromisoformat(open_stage["started"])).total_seconds())
@@ -2137,6 +2414,8 @@ def guard_bash(repo: Repo, hook: dict) -> dict | None:
         return deny("gate decisions and executed actions are recorded only by the owner (/concordia:gate) or CI")
     if "state.json" in low and re.search(r"(>|>>|\btee\b|sed\s+-i|\brm\b)", low):
         return deny("state.json is derived; run `concordia ledger derive`")
+    if re.search(r"concordia\s+complete\b", low) and hook.get("agent_type") and role_of(hook.get("agent_type")) != "lead":
+        return deny("only the lead finishes an item (`concordia complete`)")
     # episodic memory: the engine writes it at stage boundaries; agents reach it only through the MCP tools their role
     # lists, so a judging role cannot read another role's briefing and nobody rolls memory back by hand
     if re.search(r"(?<![\w./-])agent-memory\s+\w", low) or "memory.db" in low:
@@ -2362,6 +2641,8 @@ def main(argv: list[str] | None = None) -> int:
     s = sub.add_parser("doctor"); s.add_argument("--quick", action="store_true")
     s = sub.add_parser("start"); s.add_argument("kind"); s.add_argument("item"); s.add_argument("--ask", required=True)
     s.add_argument("--size", default="auto"); s.add_argument("--parent")
+    s = sub.add_parser("complete"); s.add_argument("item", nargs="?"); s.add_argument("--dry-run", action="store_true")
+    s.add_argument("--json", action="store_true")
     s = sub.add_parser("status"); s.add_argument("--all", action="store_true"); s.add_argument("--json", action="store_true")
     s = sub.add_parser("report"); s.add_argument("item"); s.add_argument("--json", action="store_true")
     s = sub.add_parser("hash"); s.add_argument("path")
@@ -2403,6 +2684,15 @@ def main(argv: list[str] | None = None) -> int:
         if a.cmd == "start":
             d = cmd_start(repo, a.kind, a.item, a.ask, a.size, a.parent)
             print(f"created {d}"); return 0
+        if a.cmd == "complete":
+            res = complete(repo, a.item or repo.current, dry_run=a.dry_run)
+            if a.json:
+                _print(res); return 0
+            print(f"{res['item']}: {'would run' if res['dry_run'] else 'completed;'} {len(res['actions'])} on_complete action(s)")
+            for r in res["actions"]:
+                detail = {k: v for k, v in r.items() if k != "action"}
+                print(f"  {r['action']}: " + "; ".join(f"{k} {', '.join(v) if isinstance(v, list) else v}" for k, v in detail.items()))
+            return 0
         if a.cmd == "status":
             rows_ = [r for r in status(repo) if a.all or not r["completed"]]
             if a.json:
@@ -2417,7 +2707,8 @@ def main(argv: list[str] | None = None) -> int:
             if a.json:
                 _print(r); return 0
             st = r["state"]
-            print(f"# {a.item} · {st['kind']} · size {st['size']} · stage {st['stage']} ({st['stage_status']})\n")
+            where = "completed" if st["completed"] else f"stage {st['stage']} ({st['stage_status']})"
+            print(f"# {a.item} · {st['kind']} · size {st['size'] or computed_size(repo, a.item)} · {where}\n")
             print("## Timeline\n| stage | attempt | started | duration s |\n| --- | --- | --- | --- |")
             for t in r["timeline"]:
                 print(f"| {t['stage']} | {t['attempt']} | {t['started']} | {t['duration_s']} |")

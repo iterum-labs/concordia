@@ -83,9 +83,9 @@ def inc_analyst(run: DryRun, attempt: int) -> None:
     ## On call and ownership
     | Role | Person |
     | --- | --- |
-    | Gate approver | Novus |
+    | Gate approver | Robin |
     | Production deploy reviewer | n/a for v0.1 (no production) |
-    | On call | Novus |
+    | On call | Robin |
 
     ## Open questions
     | Id | Question | Recommended answer | Status |
@@ -117,7 +117,7 @@ def inc_architect(run: DryRun, attempt: int) -> None:
     ## Module map
     | Module | Paths | Owner | Depends on | Flagged (auth / PII / payments / network / secrets) | Evidence | Confidence |
     | --- | --- | --- | --- | --- | --- | --- |
-    | roster | `src/roster/**`, `tests/**` | @novus | — | no | authored | high |
+    | roster | `src/roster/**`, `tests/**` | @robin | — | no | authored | high |
 
     ## Boundaries and rules
     | Rule | Enforced by | Evidence | Confidence |
@@ -162,7 +162,7 @@ def inc_architect(run: DryRun, attempt: int) -> None:
     # ADR-001 · Python standard library CLI, no framework
 
     **Status:** accepted
-    **Date:** 2026-11-16 · **Item:** INC-1 · **Deciders:** Novus (gate) · **Confidence (inferred only):** n/a
+    **Date:** 2026-11-16 · **Item:** INC-1 · **Deciders:** Robin (gate) · **Confidence (inferred only):** n/a
 
     ## Context
     The charter forbids third-party runtime dependencies and the tool is a two-command CLI maintained part-time. The
@@ -193,7 +193,7 @@ def inc_architect(run: DryRun, attempt: int) -> None:
     # ADR-002 · The roster lives in one JSON file in the repository
 
     **Status:** accepted
-    **Date:** 2026-11-16 · **Item:** INC-1 · **Deciders:** Novus (gate) · **Confidence (inferred only):** n/a
+    **Date:** 2026-11-16 · **Item:** INC-1 · **Deciders:** Robin (gate) · **Confidence (inferred only):** n/a
 
     ## Context
     The team already keeps the roster by hand; the charter's audit trail is git. A database would be the first
@@ -361,7 +361,7 @@ def inc_architect(run: DryRun, attempt: int) -> None:
       generated: []
       protected: []
     modules:
-      - { name: roster, paths: ["src/roster/**", "tests/**"], owner: "@novus", flagged: [] }
+      - { name: roster, paths: ["src/roster/**", "tests/**"], owner: "@robin", flagged: [] }
     environments: {}
     coverage: { tool: "", min_changed_files_pct: 80 }
     packages: []
@@ -964,7 +964,7 @@ def _release_md(run: DryRun, actions: list[tuple[str, str]], pr: str = "") -> No
     | Health check | n/a |
     | Rollback trigger | n/a |
     | Rollback command | n/a |
-    | On call | Novus |
+    | On call | Robin |
 
     ## Post-deploy
     - **Health at +5 min:** n/a · **Smoke on production:** n/a · **Rollback executed:** no
@@ -1030,53 +1030,6 @@ def inc_retro(run: DryRun, attempt: int) -> None:
     """))
 
 
-def inc_charter_from_frame(run: DryRun, frame: str) -> str:
-    """on_complete.promote_frame_to_charter, performed by the dry run until `concordia complete` exists."""
-    import concordia_engine as ce
-    sec = lambda h: ce.section(frame, h)  # noqa: E731  (the section body, heading excluded)
-    gate = next((e for e in reversed(ce.ledger_read(run.repo, INC)) if e["event"] == "gate.decided" and e["data"]["gate"] == "baseline"), None)
-    return dedent(f"""
-    <!-- concordia: kind=charter schema=1 -->
-    # Charter
-
-    <!-- Canonical. Changed only through a proposal approved at the baseline gate. Promoted from INC-1/10-frame.md. -->
-
-    **Approved:** 2026-11-16 · **Baseline gate event:** {gate['hash'][:12] if gate else 'pending'}
-
-    ## Vision
-    {block(sec('Vision').strip())}
-
-    ## Users
-    {block(sec('Users').strip())}
-
-    ## Horizon
-    {block(sec('Horizon').strip())}
-
-    ## Non-goals
-    {block(sec('Non-goals').strip())}
-
-    ## Constraints
-    {block(sec('Constraints').strip())}
-
-    ## Success metrics
-    {block(sec('Success metrics').strip())}
-
-    ## Environments and ownership
-    | Role | Person or system |
-    | --- | --- |
-    | Gate approver(s) | Novus |
-    | Production deploy reviewer | n/a for v0.1 |
-    | On call | Novus |
-    | Staging | none |
-    | Production | none |
-
-    ## Change log
-    | Date | Proposal | Change |
-    | --- | --- | --- |
-    | 2026-11-16 | INC-1 | promoted from the inception frame at the baseline gate |
-    """)
-
-
 def inception_run(keep: Path | None = None, verbose: bool = False, memory: str | None = None) -> DryRun:
     stubs = {
         "analyst": inc_analyst, "architect": inc_architect, "security-architect": inc_security_architect,
@@ -1086,7 +1039,7 @@ def inception_run(keep: Path | None = None, verbose: bool = False, memory: str |
         ("review", "code-reviewer"): inc_review_role("code-reviewer"),
         ("release", "docs-writer", "docs"): inc_docs_writer,
         **{("release", "release-manager", a): inc_release_manager(a) for a in ("version", "push", "pr", "merge", "tag", "deploy-staging", "deploy-prod")},
-        "retro-analyst": inc_retro, "charter_from_frame": inc_charter_from_frame,
+        "retro-analyst": inc_retro,
     }
     decisions = {"design": ["reject:ADR-002 says nothing about two people editing roster.json at once; state the consequence or choose a store with locking", "approve"]}
     return DryRun("empty", "inception", INC, "Roster: who is on call this week; stdlib Python CLI; one JSON file; one part-time maintainer",
@@ -1447,7 +1400,7 @@ def disc_architect(run: DryRun, attempt: int) -> None:
     ## Environments and ownership
     | Role | Person or system |
     | --- | --- |
-    | Gate approver(s) | Novus |
+    | Gate approver(s) | Robin |
     | Production deploy reviewer | n/a (library; released by the backend) |
     | On call | shop backend on-call (inferred) |
     | Staging | none |

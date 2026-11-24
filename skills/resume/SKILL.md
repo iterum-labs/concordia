@@ -4,7 +4,7 @@ description: Resume a work item in this or a fresh session. Sets the active item
 argument-hint: "<ID>"
 arguments: [id]
 disable-model-invocation: true
-allowed-tools: Bash(concordia ledger *), Bash(concordia profile *), Bash(concordia doctor *), Read, Write
+allowed-tools: Bash(concordia ledger *), Bash(concordia profile *), Bash(concordia doctor *), Bash(concordia complete *), Read, Write
 ---
 # /concordia:resume
 
@@ -25,7 +25,7 @@ Item `$id`.
 | `action.executed` with `result: failed` | Escalate with the run id; do not retry. |
 | `escalation.raised` unresolved | Show `ESCALATION.md` and the options; wait for the owner's choice (a gate note or a new ask). |
 | `stage.entered` without `stage.exited` | The stage was interrupted. Check whether the artifact exists and passes `artifact check`; if yes, treat as exited; if no, re-spawn the stage agent with any partial artifact path noted as *partial, overwrite*. |
-| `stage.exited` | Enter the next stage per the profile. |
+| `stage.exited` | Enter the next stage per the profile; after the last stage, `concordia complete <ID>`. |
 
 ## In-flight worktrees
 If implementers were running in worktrees, their branches may hold commits not yet merged into the item branch. List `git worktree list` and `git log <item-branch>..<track-branch>`; merge completed tracks before re-entering build; never discard a track branch.

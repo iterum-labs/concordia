@@ -24,5 +24,6 @@ required capability executing, inferred ADRs, a filled contradictions table and 
 the stub agents; each writes in the exact shape its template requires, so a template change that breaks an agent's
 output breaks a dry run first. `TestMemoryAdapterInDryRun` runs inception twice, without and with the (fake) memory
 server, and asserts the ledgers are the same and the server received the checkpoints, the verify feedback and its
-resolution, and one rollback for the scripted design rejection. Known gap the runs report: `on_complete` actions (`concordia complete`) are not
-written; the inception run promotes the charter itself and says so.
+resolution, and one rollback for the scripted design rejection. Both runs end with the real `concordia complete`: inception
+promotes its approved frame to the charter and seeds the retro's role note; discovery opens one chore item per
+remediation entry left in the backlog.

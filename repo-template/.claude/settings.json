@@ -33,6 +33,7 @@
       "Bash(concordia cost *)",
       "Bash(concordia artifact *)",
       "Bash(concordia hash *)",
+      "Bash(concordia complete *)",
       "Bash(git status *)",
       "Bash(git diff *)",
       "Bash(git log *)",

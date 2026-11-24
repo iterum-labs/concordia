@@ -32,6 +32,9 @@ The profile is the authority on sequence; the ledger is the authority on state; 
 4. **Validate the artifact** with `concordia artifact check <path>`. On failure, re-spawn the same agent once with the check's output as the first paragraph of the brief; on a second failure, escalate.
 5. **Append `stage.exited`** with the artifact hash and duration. If the profile defines a gate after this stage and its condition holds, build the packet; otherwise enter the next stage.
 
+## Finishing an item
+After the last stage exits, run `concordia complete <ID>` (`--dry-run` first if you want to show the owner what it will do). It runs the profile's `on_complete` actions: the inception charter promotion, role notes from the retro's promotions, follow-up items (hotfix → bugfix, discovery → remediation chores), a spike's approved ADR into the baseline, and the branch actions it hands to CI as `action.requested`. It refuses while a gate, an action or an escalation is open, and says why; fix the cause, never work around it. Commit what it wrote with the item's last commit, report the items it created, and leave them for the owner to start.
+
 ## Composing a brief
 A brief is complete when the agent could do its job with no other source. It contains, in this order:
 1. Item id, kind, size, loop number.
