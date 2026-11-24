@@ -12,7 +12,7 @@
       "Edit(**/state.json)",
       "Write(**/state.json)",
       "Edit(docs/concordia/engine.lock)",
-      "Write(docs/concordia/engine.lock)",
+      "Write(docs/concordia/engine.lock)", "Edit(docs/concordia/project.yaml)", "Write(docs/concordia/project.yaml)",
       "Read(./.env*)",
       "Read(**/secrets/**)",
       "mcp__memory__rollback"

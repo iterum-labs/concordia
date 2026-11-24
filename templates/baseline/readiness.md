@@ -25,9 +25,12 @@ remediation-only (baseline present, a required capability red) → all.
 | Capabilities (required) run and exit 0 | | per command |
 | `audit` is not a no-op | | |
 | Protected paths covered by CODEOWNERS | | |
-| Branch protection: required check + review | | |
+| Gate approver named | | |
+| Project settings (docs/concordia/project.yaml) | | github.protection: required or solo |
+| Branch protection: required check + review | | yellow, not enforced, in solo mode |
 | Staging health endpoint reachable | | |
 | Memory server detected (optional) | | |
+| Memory settings keep judging roles cold | | only when the memory server is configured |
 | Worktree clean | | |
 
 **Allowed kinds now:** none / inception / discovery / remediation-only / all

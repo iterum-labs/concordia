@@ -1,7 +1,7 @@
 ---
 name: init
 description: Prepare a repository for Concordia. Writes the repo template (settings fragment, docs/concordia skeleton, fail-closed capabilities, workflows, CODEOWNERS, CLAUDE.md snippet), pins the engine version, commits, and runs doctor. Idempotent. owner-invoked only.
-argument-hint: "[--remote <owner/repo>] [--no-commit]"
+argument-hint: "[--solo] [--remote <owner/repo>] [--no-commit]"
 disable-model-invocation: true
 allowed-tools: Bash(concordia init *), Bash(concordia doctor *), Bash(git status *), Bash(git add *), Bash(git commit *), Bash(gh repo view *), Read
 ---
@@ -15,12 +15,13 @@ You are preparing this repository for the engine. Arguments: `$ARGUMENTS`.
 3. The working tree is clean, or the owner has said in this message that dirty is fine. Never stash or discard.
 
 ## What you run
-`concordia init $ARGUMENTS`. It writes, without overwriting a file that already differs from the template unless `--force`:
+`concordia init`, adding `--solo` if the arguments include it. `--remote` and `--no-commit` are yours to act on (above and below); never pass them to the CLI. It writes, and never overwrites a file that already exists (`--force-settings` re-merges only the settings fragment):
 - `.claude/settings.json` fragment: the engine's `deny` and `ask` rules merged into any existing file (report what was merged).
 - `docs/concordia/` skeleton: `baseline/` templates, `work/`, `proposals/`, `_templates` pointer, `.current` absent.
 - `docs/concordia/baseline/capabilities.yaml` with every command as a fail-closed stub (`exit 1 "not configured"`).
 - `.github/workflows/ci.yml`, `concordia-gates.yml`, `concordia-resume.yml`; `CODEOWNERS` lines; `CLAUDE.md` snippet appended if absent.
 - `docs/concordia/engine.lock` with the plugin version and the checksum of profiles and schemas.
+- `docs/concordia/project.yaml`, the owner's settings: `github.protection: required`, or `solo` with `--solo`.
 
 ## Then
 1. Show the owner the list of files written, merged and skipped.

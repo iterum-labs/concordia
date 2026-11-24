@@ -112,16 +112,21 @@ Each rule lives at the lowest layer that can hold it, so a rule survives even if
 | --- | --- | --- |
 | L1 | Agent tool lists | Judging roles have no Edit or Write. Only the lead can start agents, and only the fixed roster. |
 | L2 | Plugin hooks (below) | Stage and gate order, path ownership, git safety, ledger integrity, artifact schemas, tests green at hand-over, budgets |
-| L3 | `.claude/settings.json`, written by `init` | Deny rules that hold even with the plugin disabled: no force push, no `--no-verify`, no edits to `.claude/`, the ledger or the lock |
+| L3 | `.claude/settings.json`, written by `init` | Deny rules that hold even with the plugin disabled: no force push, no `--no-verify`, no edits to `.claude/`, the ledger, the lock or the project settings |
 | L4 | GitHub | Branch protection with a required CI check and review; `CODEOWNERS` on the baseline, settings and workflows |
 | L5 | CI credentials | Deploy credentials exist only in a protected GitHub environment; no agent process can reach production |
 
-L4 and L5 rely on GitHub features that the free plan offers only for public repositories; see the
+L4 and L5 rely on GitHub features that the free plan offers only for public repositories, and L4's required review
+assumes someone other than the author of a pull request can approve it. A project worked by one person, or on a plan
+without branch protection, sets `github.protection: solo` in `docs/concordia/project.yaml` (or runs
+`concordia init --solo`). `doctor` then reports the missing protection as not enforced instead of failing, and every
+gate packet carries the line `GitHub protection: not enforced`. L1 to L3 are unchanged: agents still cannot record a
+gate decision, and in a terminal session every push and merge is a prompt you confirm. See the
 [design document](docs/design.md) for what each layer needs.
 
 ## Install and first run
 
-Concordia is pre-release. Its 61 tests pass, including scripted end-to-end runs of inception and discovery in which
+Concordia is pre-release. Its 66 tests pass, including scripted end-to-end runs of inception and discovery in which
 the real engine drives stub agents, but it has not yet run with live agents. Treat the steps below as a trial.
 
 ```bash
@@ -133,8 +138,9 @@ claude --plugin-dir ~/concordia --agent concordia:lead
 
 In the session:
 
-1. `/concordia:init` writes the settings, the `docs/concordia/` skeleton, the workflows, `CODEOWNERS` and the
-   approvers file (with your GitHub login), and pins the engine version.
+1. `/concordia:init` writes the settings, the `docs/concordia/` skeleton, the workflows, `CODEOWNERS`, the approvers
+   file (with your GitHub login) and `project.yaml`, and pins the engine version. Working alone, use
+   `/concordia:init --solo`.
 2. `/concordia:doctor` reports what the repository is ready for. An empty repository allows only `inception`; an
    existing codebase without a baseline allows only `discovery`.
 3. `/concordia:start inception INC-1 "An internal tool for …"` starts the first item.
@@ -149,8 +155,8 @@ The slash commands, the hooks and the agents all work through this CLI.
 
 | Command | Purpose |
 | --- | --- |
-| `concordia init` | Write the repository template, merge the settings fragment, pin `engine.lock` |
-| `concordia doctor [--quick]` | Readiness: lock, settings, baseline and its gate, capabilities executed, CODEOWNERS, branch protection, staging health, memory server. Writes `readiness.md` and the kinds allowed to start; exits 1 when red |
+| `concordia init [--solo]` | Write the repository template, merge the settings fragment, pin `engine.lock`; `--solo` writes `github.protection: solo` |
+| `concordia doctor [--quick]` | Readiness: lock, settings, project settings, baseline and its gate, capabilities executed, CODEOWNERS, branch protection, staging health, memory server. Writes `readiness.md` and the kinds allowed to start; exits 1 when red |
 | `concordia start <kind> <ID> --ask "…" [--size S\|M\|L]` | Create the item: its folder, `00-ask.md`, `item.created` |
 | `concordia complete [<ID>] [--dry-run]` | After the last stage, run the profile's completion actions (charter promotion, follow-up items, a spike's decision into the baseline), then `item.completed` |
 | `concordia status`, `concordia report <ID>` | Every item's stage, what it waits on, loops, tokens and budget; one item's timeline, gates, cost and trace matrix |
@@ -243,7 +249,7 @@ docs/design.md               the design: the authority on names, stages, gates a
 ## Tests
 
 ```bash
-python3 -m unittest discover -s tests -v              # 61 tests, about 25 s
+python3 -m unittest discover -s tests -v              # 66 tests, about 25 s
 python3 tests/dryrun.py inception -v                  # one dry run, step by step
 python3 tests/dryrun.py discovery --keep /tmp/disc    # keep the finished repository to inspect
 ```
