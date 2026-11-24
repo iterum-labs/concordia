@@ -1,130 +1,262 @@
 # Concordia
 
-## 🚀 What is this?
+A gated delivery pipeline for Claude Code. Specialist agents do the work, you decide at named gates, and the rules
+that matter are enforced by hooks rather than requested in prompts.
 
-A full stack specialist agent team that runs any kind of software work (feature, bugfix, refactor, spike, hotfix, chore) for an empty repository(inception) or an existing one(discovery).
-- 👾 A SDLC engine for Claude Code
-- 🔌 Installed once as a plugin 
-- 🚥 Gated and owner-in-loop at each gate to decide
+Letting a team of agents carry a feature from idea to merge raises two problems. You lose sight of what was decided,
+by whom and on what evidence. And a rule written in a prompt, such as "never push to main" or "reviewers must not
+see the builder's notes", holds only as long as the model reading it chooses to follow it. Concordia answers both.
+Each piece of work moves through stages owned by fifteen specialist agents. Between stages you decide at a gate,
+from a one-page packet whose numbers the engine computed. Every decision is appended to a hash-chained ledger. Every
+rule that matters is a hook, a permission or a branch protection, so breaking it is refused rather than discouraged.
 
-Concordia runs that work through specialist agents, with the owner deciding at named gates recorded in an
-append-only ledger, and with every rule that matters enforced by a hook rather than a prompt. The design document,
-[`docs/design.md`](docs/design.md), is the authority; this README is the map of the implementation, and
-[`CLAUDE.md`](CLAUDE.md) holds the invariants every change to the engine is reviewed against.
+Concordia is a Claude Code plugin with no dependencies beyond git, Python 3 and PyYAML. It works the same on a new,
+empty repository (inception) and on an existing codebase (discovery), and it never names a language or framework:
+your stack is reached only through the commands you declare in `capabilities.yaml`.
 
-## ⚡️ Quick Start (Install)
+## A gate, as you see it
 
+At each gate the lead agent writes a short packet: what is proposed, the one trade-off, the risks. The **Evidence**
+section is not written by any agent. The engine renders it from the artifacts, the test run, git and the ledger,
+then stamps a hash over the whole packet. Your decision quotes that hash, so if anything in the packet changes after
+you read it, the decision is refused and a new request is needed.
+
+This is the Evidence section of the merge packet from the inception dry run in [`tests/`](tests/), unedited:
+
+```text
+## Evidence
+| Check | Value |
+| --- | --- |
+| Traceability matrix | 3 criteria; gaps 0 — table below |
+| Verification | pass 3 · fail 0 · blocked 0 · loops 1 |
+| Findings | blocker 0 · major 0 · minor 0 · nit 1 · open 1 |
+| Test suite | pass · 0.2 s |
+| Coverage on changed files | unknown (no coverage tool in capabilities.yaml; threshold 80 %) |
+| Diff | files 38 · +921 −252 · commits 23 (vs main) |
+| Deviations from plan | 0 |
+| Test changes for review | 1 (tests/test_roster.py) |
+| Baseline proposals bundled | 0 |
+| Cost to date | tokens 236,400 · est. $0.79 (at API list price) · loops cost 32 % |
+
+**Traceability matrix**
+
+| Criterion | Design | Tasks | Tests | Verify | Findings |
+| --- | --- | --- | --- | --- | --- |
+| AC-1 | — | T-2 | 2 | pass | F-1(open) |
+| AC-2 | — | T-3 | 4 | pass | — |
+| AC-3 | — | T-1 | 2 | pass | — |
+
+Evidence hash: `e5d3e1143e5c34b2cca6e153fa6be1b609248b8a5c95a360d6349cbe816a9305` · computed 2026-11-23T23:09:19+00:00 · every value above was computed by the engine
 ```
-git clone <this repo> ~/concordia-engine
-python3 -m pip install pyyaml                    # the only dependency
-claude plugin install ~/concordia-engine         # or: claude --plugin-dir
-~/concordia-engine for a trial session
-ln -s ~/concordia-engine/bin/concordia ~/.local/bin/concordia
-```
 
-Then, in a project in the below order:
+A value the engine cannot compute is shown as `unknown` with the reason, never estimated. You decide in the terminal
+with `/concordia:gate approve INC-1 merge "<note>"`, or with a pull-request review whose body starts with
+`/concordia:gate approve merge "<note>"`.
 
-1. `claude --agent concordia:lead`,
-2. `/concordia:init`, 
-3. `/concordia:doctor`, 
-4. `/concordia:start inception INC-1 "…"` or `/concordia:start discovery DISC-1 "…"`.
+## What enforcement looks like
 
-## 🧪 Run the tests
+These are the responses of the plugin's hooks to three things an agent might try in a project that has just started
+a feature. Each is the hook's actual output:
 
-    python3 -m unittest discover -s tests -v          # 51 tests, about 25 s (the three dry runs are ~8 s each)
-    CONCORDIA_TEST_AGENT_MEMORY=agent-memory python3 -m unittest discover -s tests   # also against a real memory server
-    python3 tests/dryrun.py inception -v              # one dry run, step by step
-    python3 tests/dryrun.py discovery --keep /tmp/d   # leave the finished repository behind to inspect
-
-A dry run: 
-- copies a fixture into a temporary git repository
-- drives the lead's protocol through the real engine.
-
-Engine:
-- `init`, `doctor`, `start`, every spawn through gate-guard and budget-guard, 
-- every write through path-guard, 
-- every stop through the artifact and test checks, 
-- every stage exit through `stage_exit_check`, 
-- every gate through `ledger request` (evidence rendered, `requires` enforced, hashes bound) and a scripted owner decision. 
-- The specialists are stubs (`tests/dryrun_stubs.py`) that write what a good agent would; the capability commands run for real. 
-- The inception run scripts one design rejection and one verify→build loop; the discovery run's architect infers the module map from the fixture's imports. Both end with a green `doctor`, an approved baseline ledger and a verified item ledger.
-
-## 🧱 Layout
-
-    .claude-plugin/plugin.json   plugin manifest (name "concordia", hooks path)
-    engine.yaml                  tier→model map, price table, budget defaults, headless and memory settings
-    agents/                      15 roles, addressed as concordia:<role>
-    skills/                      operator skills (/concordia:init … upgrade) and role skills injected into agents
-    profiles/                    one YAML per kind; README.md is the schema and the validator's rules
-    templates/                   work-item artifacts, gate packet + evidence blocks, baseline documents
-    hooks/hooks.json             guards: event → matcher → script; two prompt-type rubrics inline
-    hooks/*.py                   thin wrappers; all logic is in the engine module; PreToolUse guards deny on any error
-    hooks/rubric/                editable sources of the rubric prompts
-    bin/concordia                CLI launcher
-    bin/concordia_engine.py      the engine: ledger, derive, gates, conditions, trace matrix, cost, doctor, guards
-    repo-template/               what /concordia:init writes into a project
-    tests/                       unittest suite; builds real repositories in temp dirs
-    tests/fixtures/              empty/ and brownfield/ (a small `billing` package with deliberate flaws) for the dry runs
-    tests/dryrun.py              scripted end-to-end runs of inception and discovery against the real engine
-
-## The engine CLI
-
-| Command                                                                          | Purpose                                                                                                                                                                                                   |                                                                                     |
-| -------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
-| `concordia init`                                                                 | Write the repo template, merge the settings fragment, pin `engine.lock`                                                                                                                                   |                                                                                     |
-| `concordia doctor [--quick]`                                                     | Readiness: lock, settings rules, baseline + gate, capabilities executed, audit, CODEOWNERS, branch protection, staging health, memory server, clean tree → `readiness.md`, allowed kinds, exit 1 when red |                                                                                     |
-| `concordia start <kind> <ID> --ask "…" [--size]`                                 | Create the item folder, `00-ask.md`, `item.created`, set `.current`                                                                                                                                       |                                                                                     |
-| `concordia ledger append <ID> <event> --data JSON`                               | Append an agent event (hash-chained); privileged events refused                                                                                                                                           |                                                                                     |
-| `concordia packet evidence <ID> --gate <g> [--write] [--json] [--no-run]`        | Render the gate's evidence block (every value computed; `unknown (reason)` where it cannot be); `--write` puts it under `## Evidence` in the packet, keeping `Note:` annotations                          |                                                                                     |
-| `concordia ledger request <ID> --gate <g> [--no-render] [--no-run]`              | Re-render the evidence block into `gates/GATE-<g>.md`, stamp the packet hash, append `gate.requested` with both hashes                                                                                    |                                                                                     |
-| `concordia ledger gate --item <ID> --gate <g> --decision … --note … --surface …` | The owner's decision; verifies the pending gate and the packet hash                                                                                                                                       |                                                                                     |
-| `concordia ledger derive / read / verify <ID>`                                   | Replay state; dump; check the hash chain                                                                                                                                                                  |                                                                                     |
-| `concordia profile get / check / eval / next [<kind>                             | <ID>]`                                                                                                                                                                                                    | Read, validate, evaluate conditions, compute the next stage with its gate and model |
-| `concordia artifact check <path> [--item]`                                       | Headings/tables from the template are the schema; upstream ids must resolve; kind-specific rules                                                                                                          |                                                                                     |
-| `concordia trace matrix <ID>`                                                    | AC → design → tasks → tests (found in `paths.tests`) → verify verdict → findings, with gaps                                                                                                               |                                                                                     |
-| `concordia cost [<ID>]`                                                          | Tokens by stage, loop and tier; USD at the dated price table                                                                                                                                              |                                                                                     |
-| `concordia cap run <name> [--env K=V] [-- args]`                                 | Run a capability; `ci_only` refused unless `CONCORDIA_CI=1`                                                                                                                                               |                                                                                     |
-| `concordia status`, `concordia report <ID>`                                      | The owner views                                                                                                                                                                                           |                                                                                     |
-| `concordia upgrade [--dry-run]`                                                  | Refuses with pending gates; rewrites the lock; records `engine.upgraded` per item                                                                                                                         |                                                                                     |
-| `concordia hook <name>`                                                          | What the wrappers call; reads hook JSON on stdin                                                                                                                                                          |                                                                                     |
-
-## Guards
-
-| Hook | Event | Holds |
+| The agent tries to | Hook | Response |
 | --- | --- | --- |
-| gate-guard | PreToolUse Agent | the role belongs to the current/next/loop-target stage; the gate before it is approved with a matching packet hash; build stages need green readiness; loop and gate-reject budgets; conditional agents; size overrides (merged gates, added reviewers) |
-| budget-guard | PreToolUse Agent | spend + expected stage cost ≤ item budget (quality bar, else engine defaults; expected = repo median after 3 samples) |
-| git-guard | PreToolUse Bash | no push to the default branch, no force, no `--no-verify`, no `reset --hard`, no recursive delete of the repo/home; ledger and state.json append-only; no `ledger gate`/privileged events; `ci_only` capabilities refused; raw stack commands redirected to `concordia cap run` |
-| path-guard | PreToolUse Edit/Write/Read | protected paths; secrets unreadable; baseline writable only by inception/discovery; `00-ask.md` immutable; only the current stage's outputs (plus gates/, evidence/, adr/, ESCALATION.md) writable in the item folder; track file sets enforced from the worktree's branch |
-| artifact-guard | SubagentStop (stage roles) | the outputs the agent wrote pass `artifact check` (in a stage with several agents, an output still unwritten is left to its author); trace coverage when the stage lists it |
-| stage exit | `ledger append … stage.exited` (CLI) | every output of the stage exists, is not the unfilled template, and passes `artifact check`; the lead cannot close a stage otherwise |
-| gate requires | `ledger request` (CLI) | every fact in the gate's `requires` holds (`verify_pass`, `review_clean`, `doctor_green`, `harness_green`, `staging_smoke_pass`); the evidence block is re-rendered before the hash is stamped |
-| test-guard | SubagentStop (builders) | `test-changed` (or `test`) then `lint` green in the agent's cwd, else exit 2 with the tail; releases after 3 consecutive blocks so a stuck agent returns to the lead |
-| task-guard | TaskCompleted | the task's declared test (`test-one` with `$TEST`, else `test-changed`) passes |
-| cost-meter | SubagentStop (all), Stop | sums usage from the subagent transcript (whole) or the lead transcript (incrementally, by line offset) into `stage.cost`; records `tokens: unknown` with a reason when it cannot parse |
-| rubric | SubagentStop analyst, planner | prompt-type semantic check of frames and plans; advisory |
-| memory adapter | every `stage.entered` / `stage.exited` (inside `ledger append`) | optional, on when `doctor` finds the `agent-memory` server (0.3.0+) and never in CI: checkpoints `<ID>:<stage>:enter` and `:exit`; failing criteria and open blocker/major findings stored as item feedback, resolved when they pass or close; a stage re-run after a gate rejection or a budget cut rolls memory back to its entry. Calls `agent-memory apply`; never writes a ledger event, never fails the append |
+| Start the implementer while the item is still being framed | `gate-guard` | `implementer is not part of the frame stage of a feature; allowed now: analyst` |
+| Record a gate decision itself: `concordia ledger append FEAT-1 gate.decided …` | `git-guard` | `gate decisions and executed actions are recorded only by the owner (/concordia:gate) or CI` |
+| `git push origin main` | `git-guard` | `pushing to the default branch is never allowed; work happens on the item branch and merges through a PR` |
 
-## Things to verify on your Claude Code version before relying on them
+A guard that cannot evaluate a call, because of a missing dependency or an error in the engine, denies it. Nothing
+falls back to "allow".
 
-These are the assumptions the implementation makes about the host; each is a five-minute check.
-1. Plugin skills are invoked as `/concordia:<name>`; named skill arguments (`$decision`, `$id`) are substituted before the `` !`…` `` line in `skills/gate/SKILL.md` runs. If not, switch the skill to `$ARGUMENTS` and let the CLI parse.
-2. `SubagentStop` input carries `agent_type`, `agent_id` and `agent_transcript_path`; PreToolUse input carries `cwd` (used for the worktree track boundary).
-3. `claude -p … --plugin-dir <dir>` loads the engine headlessly in `concordia-resume.yml`; the JSON result carries `usage`, `duration_ms`, `total_cost_usd`.
-4. Plugin agents ignore frontmatter `hooks`/`permissionMode`/`mcpServers` (the design relies on plugin hooks instead; nothing to change if this holds).
-5. Transcript JSONL lines carry `message.usage` and `message.model` (cost-meter degrades to `tokens: unknown` if not).
-6. With the memory server installed: an agent's `tools` list may name `mcp__memory__*` tools (lead, retro-analyst) and the agent still loads when the server is absent; the `env` block of the project's `.claude/settings.json` reaches the user-scope `agent-memory hook` processes, so `AGENT_MEMORY_BRIEFING_SKIP` keeps the judging roles cold.
+## How work flows
 
-## Decisions taken in the implementation
+```mermaid
+flowchart LR
+    ask(["ask"]) --> frame --> G1{{"frame gate"}} --> design --> G2{{"design gate"}} --> plan --> G3{{"plan gate"}}
+    G3 --> build --> verify --> review --> G4{{"merge gate"}} --> release --> G5{{"deploy gate"}} --> learn --> done(["complete"])
+    verify -. "criterion fails" .-> build
+    review -. "blocker or major finding" .-> build
+    G2 -. "reject" .-> design
+```
 
-- **Python 3 + PyYAML**, one module, no other dependency; hooks are wrappers so every rule is a unit-testable function.
-- **The ledger is hash-chained** (`prev`, `hash` per line); `ledger verify` and the CI job detect tampering.
-- **Privileged events** (`gate.decided`, `action.executed`) need `--privileged` *and* `CONCORDIA_CI=1`, or the `gate` skill's shell expansion; git-guard also blocks the command text from agents. Branch protection remains the backstop.
-- **Conditions are data** (`any`/`all`/`not` over named booleans computed from the artifacts); no expression language.
-- **Schemas are the templates**: required headings and tables come from the template with the same marker kind; no separate schema files to drift. Templates carry their guidance and worked examples in HTML comments (who fills it, the one rule, the checks, GOOD/BAD rows per section); every parser strips comments first, so an agent may keep the guidance in the artifact and is never graded on an example.
-- **The baseline is six files** — `charter`, `architecture`, `security`, `conventions`, `quality-bar`, `capabilities.yaml` — plus `adr/`, `backlog` and the generated `readiness`; `doctor` is red while any of the six is missing.
-- **Scratch state** (stop counters, transcript offsets) lives in the OS temp dir keyed by repo path, never in the worktree.
+That is the full path, the one a feature takes. Each kind of work is a profile, a YAML file that says which stages
+run and which gates apply; neither the agents' prompts nor the hooks contain a single `if kind == …`.
 
-## Not implemented in this version
+| Kind | For | Gates you decide |
+| --- | --- | --- |
+| `feature` | New capability with acceptance criteria | frame, design, plan, merge, deploy |
+| `bugfix` | Reproduce first; a failing regression test before any fix | frame, design (only when the cause crosses a boundary), merge, deploy |
+| `refactor` | Behaviour-preserving change; characterization tests before any move | frame, design, plan, merge, deploy |
+| `spike` | A time-boxed investigation that ends in a decision record, never in merged code | frame, decision |
+| `hotfix` | A production incident on a compressed path; the full design and review follow as a bugfix item | merge, deploy |
+| `chore` | Tooling and configuration with no change in behaviour | frame, merge |
+| `inception` | An empty repository: charter, architecture, stack decisions, scaffold, a walking skeleton | frame, design, plan, merge, baseline, deploy |
+| `discovery` | An existing codebase: the architecture inferred with evidence and confidence, remediation planned | merge, baseline |
 
-`upgrade` migrates nothing but the lock (it refuses under pending gates and records the version change); `on_complete` actions are validated but not executed (`concordia complete` is not written); the OpenTelemetry comparison is specified in the design and reserved for the next version; the memory adapter does not reach CI (headless runs have no memory). `CODEOWNERS` and the `approvers` file name the owner's GitHub login (`iterum-labs`); the GitHub workflows still reference `OWNER/concordia-engine` and `vars.CONCORDIA_ENGINE_REPO`, to be set before the GitHub surface is used.
+The deploy gate applies only when a production environment is defined. Feature, bugfix, refactor, spike and chore
+add the baseline gate when the work proposes a change to the project's baseline.
+
+**The baseline** is what inception or discovery produce and every later item reads: the charter, the architecture
+and its decision records, the security baseline, conventions, the quality bar with its token budgets, and the
+capability contract. It changes only through the baseline gate.
+
+**The roster** is fifteen agents. The lead orchestrates and holds no opinion about the code. The analyst, architect,
+security-architect and planner shape the work; the test-engineer, implementer and scaffolder build it; the verifier,
+code-reviewer, security-reviewer and design-reviewer judge it, with no tool that can edit a file; the docs-writer and
+release-manager ship it; the retro-analyst turns each item's history into proposals for the next.
+
+## Enforcement, layer by layer
+
+Each rule lives at the lowest layer that can hold it, so a rule survives even if a layer above it is bypassed.
+
+| Layer | Where | Holds |
+| --- | --- | --- |
+| L1 | Agent tool lists | Judging roles have no Edit or Write. Only the lead can start agents, and only the fixed roster. |
+| L2 | Plugin hooks (below) | Stage and gate order, path ownership, git safety, ledger integrity, artifact schemas, tests green at hand-over, budgets |
+| L3 | `.claude/settings.json`, written by `init` | Deny rules that hold even with the plugin disabled: no force push, no `--no-verify`, no edits to `.claude/`, the ledger or the lock |
+| L4 | GitHub | Branch protection with a required CI check and review; `CODEOWNERS` on the baseline, settings and workflows |
+| L5 | CI credentials | Deploy credentials exist only in a protected GitHub environment; no agent process can reach production |
+
+L4 and L5 rely on GitHub features that the free plan offers only for public repositories; see the
+[design document](docs/design.md) for what each layer needs.
+
+## Install and first run
+
+Concordia is pre-release. Its 61 tests pass, including scripted end-to-end runs of inception and discovery in which
+the real engine drives stub agents, but it has not yet run with live agents. Treat the steps below as a trial.
+
+```bash
+git clone https://github.com/iterum-labs/concordia ~/concordia
+python3 -m pip install pyyaml
+cd ~/src/your-project
+claude --plugin-dir ~/concordia --agent concordia:lead
+```
+
+In the session:
+
+1. `/concordia:init` writes the settings, the `docs/concordia/` skeleton, the workflows, `CODEOWNERS` and the
+   approvers file (with your GitHub login), and pins the engine version.
+2. `/concordia:doctor` reports what the repository is ready for. An empty repository allows only `inception`; an
+   existing codebase without a baseline allows only `discovery`.
+3. `/concordia:start inception INC-1 "An internal tool for …"` starts the first item.
+
+To use the CLI in your own shell, link it: `ln -s ~/concordia/bin/concordia ~/.local/bin/concordia`. Episodic memory
+across sessions is optional: with [agent-memory](https://github.com/iterum-labs/agent-memory) installed, `doctor`
+detects it and the engine records checkpoints and QA feedback at every stage boundary.
+
+## The CLI
+
+The slash commands, the hooks and the agents all work through this CLI.
+
+| Command | Purpose |
+| --- | --- |
+| `concordia init` | Write the repository template, merge the settings fragment, pin `engine.lock` |
+| `concordia doctor [--quick]` | Readiness: lock, settings, baseline and its gate, capabilities executed, CODEOWNERS, branch protection, staging health, memory server. Writes `readiness.md` and the kinds allowed to start; exits 1 when red |
+| `concordia start <kind> <ID> --ask "…" [--size S\|M\|L]` | Create the item: its folder, `00-ask.md`, `item.created` |
+| `concordia complete [<ID>] [--dry-run]` | After the last stage, run the profile's completion actions (charter promotion, follow-up items, a spike's decision into the baseline), then `item.completed` |
+| `concordia status`, `concordia report <ID>` | Every item's stage, what it waits on, loops, tokens and budget; one item's timeline, gates, cost and trace matrix |
+| `concordia ledger append <ID> <event> --data JSON` | Append an event to the hash-chained ledger; privileged events are refused |
+| `concordia ledger request <ID> --gate <g>` | Render the evidence into the packet, stamp its hash, append `gate.requested` |
+| `concordia ledger gate --item <ID> --gate <g> --decision … --note …` | Record your decision; checks the pending gate and the packet hash |
+| `concordia ledger derive \| read \| verify <ID>` | Replay the state; print the events; verify the hash chain |
+| `concordia packet evidence <ID> --gate <g>` | Render a gate's evidence block on its own |
+| `concordia profile get \| check \| eval \| next` | Read or validate a profile, evaluate its conditions, compute the next stage |
+| `concordia artifact check <path>` | Check an artifact against its template: headings, tables, ids that resolve upstream |
+| `concordia trace matrix <ID>` | Acceptance criteria to design, tasks, tests, verification and findings, with gaps |
+| `concordia cost [<ID>]` | Tokens by stage, loop and tier, priced from a dated table |
+| `concordia cap run <name>` | Run a capability from `capabilities.yaml`; CI-only capabilities are refused outside CI |
+| `concordia upgrade [--dry-run]` | Move the project to the installed engine version |
+
+## The hooks
+
+| Hook | Runs on | Holds |
+| --- | --- | --- |
+| `gate-guard` | Starting an agent | The role belongs to the current stage; the gate before it is approved with a matching packet hash; build stages need a green `doctor`; loop and rejection budgets |
+| `budget-guard` | Starting an agent | Spend so far plus the stage's expected cost stays within the item's budget, else the budget gate |
+| `git-guard` | Bash | No push to the default branch, no force, no `--no-verify`, no hard reset; the ledger is append-only; no agent records a gate decision; CI-only capabilities refused |
+| `path-guard` | Edit, Write, Read | Protected paths and secrets; the baseline is writable only by the entry kinds; each stage writes only its own outputs; parallel builders stay inside their file sets |
+| `artifact-guard` | A subagent stops | What it wrote passes `artifact check` |
+| `test-guard` | A builder stops | Changed tests, then lint, pass in its working tree, or it is sent back with the failures |
+| `task-guard` | A task is completed | The task's declared test passes |
+| `cost-meter` | A subagent or the lead stops | Token usage from the transcript into the ledger, or `unknown` with the reason |
+| `rubric` | Analyst or planner stops | A second, semantic check of frames and plans; advisory |
+
+Two more checks live in the CLI: a stage cannot be closed while an output is missing or fails its check, and a gate
+cannot be requested while one of its required facts (`verify_pass`, `review_clean`, `harness_green`, …) is false.
+
+## Design decisions
+
+- **One module, one dependency.** All logic is in `bin/concordia_engine.py`; the hook scripts are wrappers, so
+  every rule is a function with a unit test.
+- **The ledger is the record.** `ledger.jsonl` is append-only and hash-chained; state is derived by replaying it,
+  and the CI job verifies the chain on every pull request.
+- **Templates are the schemas.** An artifact's required headings and tables come from its template, so there are no
+  separate schema files to drift. Templates carry their guidance and worked examples in HTML comments, which every
+  parser strips first: an agent can keep the guidance in its artifact and is never graded on an example.
+- **Conditions are data.** Profiles combine named facts computed from the artifacts with `any`, `all` and `not`.
+  There is no expression language to parse or to inject into.
+- **Humans decide, CI executes.** No agent can record a gate decision or an executed action. In headless runs the
+  lead appends `action.requested`, and a workflow performs the push, merge or deploy under branch protection.
+- **Silent outside Concordia.** Installed for a user, the hooks run in every session; in a repository without
+  `docs/concordia/` they allow everything and print nothing.
+
+## Host assumptions still to verify
+
+The engine relies on these behaviours of Claude Code. Each is a short check on a current version, and the first
+live run will confirm them.
+
+1. Plugin skills are invoked as `/concordia:<name>`, and named skill arguments are substituted before the shell
+   line in `skills/gate/SKILL.md` runs.
+2. `SubagentStop` input carries `agent_type`, `agent_id` and `agent_transcript_path`; `PreToolUse` input carries
+   `cwd`.
+3. `claude -p … --plugin-dir <dir>` loads the engine in `concordia-resume.yml`, and its JSON result carries `usage`,
+   `duration_ms` and `total_cost_usd`.
+4. Plugin agents ignore the frontmatter fields `hooks`, `permissionMode` and `mcpServers`; the engine relies on
+   plugin hooks instead.
+5. Transcript lines carry `message.usage` and `message.model`.
+6. An agent whose tool list names `mcp__memory__*` tools still loads when the memory server is absent, and the `env`
+   block of the project's settings reaches the memory server's hooks.
+
+## Not yet built
+
+- The GitHub workflows clone the engine from a placeholder URL at a release tag; both are set before the GitHub
+  surface is first used.
+- `upgrade` rewrites the version lock but migrates no artifacts.
+- Episodic memory does not reach headless CI runs.
+- The agent-teams option and an OpenTelemetry cost comparison are specified in the design and planned.
+
+## Repository map
+
+```text
+.claude-plugin/plugin.json   plugin manifest
+engine.yaml                  model tiers, price table, budget defaults, headless and memory settings
+agents/                      the fifteen roles, addressed as concordia:<role>
+skills/                      slash commands (/concordia:init … upgrade) and skills injected into roles
+profiles/                    one YAML per kind of work; profiles/README.md is the schema and the validator's rules
+templates/                   work-item artifacts, gate packets and evidence blocks, baseline documents
+hooks/                       hooks.json and thin wrappers; rubric prompts in hooks/rubric/
+bin/                         the CLI launcher and the engine module
+repo-template/               what /concordia:init writes into a project
+tests/                       unit tests and the scripted dry runs, on fixtures/empty and fixtures/brownfield
+docs/design.md               the design: the authority on names, stages, gates and events
+```
+
+## Tests
+
+```bash
+python3 -m unittest discover -s tests -v              # 61 tests, about 25 s
+python3 tests/dryrun.py inception -v                  # one dry run, step by step
+python3 tests/dryrun.py discovery --keep /tmp/disc    # keep the finished repository to inspect
+```
+
+Every test builds real git repositories in temporary directories. A dry run copies a fixture, then drives the lead's
+protocol through the real engine: every agent start passes the gate and budget guards, every write passes the path
+guard, every stop passes the artifact and test checks, every gate renders its evidence and binds its hash, and a
+scripted owner decides. Only the specialists are stubs, writing what a good agent would; the capability commands run
+for real. The inception run includes one design rejection and one verify-to-build loop, and both runs end with a
+green `doctor`, an approved baseline and a verified ledger.
+
+## Further reading
+
+- [`docs/design.md`](docs/design.md): the full design, including the roadmap to v0.2.
+- [`CLAUDE.md`](CLAUDE.md): the invariants every change to the engine is reviewed against.
+- [`profiles/README.md`](profiles/README.md): the profile schema and the validator's rules.

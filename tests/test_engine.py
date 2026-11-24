@@ -195,6 +195,7 @@ class RepoCase(unittest.TestCase):
         os.environ["CLAUDE_PROJECT_DIR"] = str(self.root)
         os.environ.pop("CONCORDIA_CI", None)
         os.environ["CONCORDIA_MEMORY_SERVER"] = "0"          # never the developer's own memory server
+        os.environ["CONCORDIA_OWNER"] = "octo-owner"         # never the developer's own GitHub login
         for k in ("CONCORDIA_MEMORY_CMD", "FAKE_MEMORY_LOG", "FAKE_MEMORY_VERSION", "FAKE_MEMORY_FAIL"):
             os.environ.pop(k, None)
         self.engine = ce.Engine(ENGINE)
@@ -901,6 +902,7 @@ class TestMemoryAdapter(RepoCase):
         skip = s["env"]["AGENT_MEMORY_BRIEFING_SKIP"].split(",")
         self.assertEqual(set(skip), {f"concordia:{r}" for r in ce.JUDGING_ROLES})
         self.assertIn("concordia:implementer=600", s["env"]["AGENT_MEMORY_BRIEFING_TOKENS"])
+        self.assertEqual(s["env"]["AGENT_MEMORY_ITEM_FILE"], "docs/concordia/.current")   # agent-memory assumes no file
         self.assertIn("mcp__memory__rollback", s["permissions"]["deny"])
         s["env"] = {"AGENT_MEMORY_BRIEFING_SKIP": "my-reviewer", "AGENT_MEMORY_BRIEFING_TOKENS": "*=500"}
         (self.root / ".claude" / "settings.json").write_text(json.dumps(s))
@@ -950,6 +952,165 @@ class TestMemoryAdapter(RepoCase):
         self.enter("build"); self.enter("verify")
         ce.ledger_append(self.repo, item, "stage.exited", {"stage": "verify"})
         self.assertNotIn("AC-2 fail", brief())
+
+
+class TestComplete(RepoCase):
+    """`concordia complete`: a profile's on_complete actions run only after the last stage, write only what a gate
+    approved, and turn remote work into action.requested."""
+
+    def decide(self, item, gate, decision="approve"):
+        ce.ledger_append(self.repo, item, "gate.decided", {"gate": gate, "decision": decision, "packet_hash": "0" * 64},
+                         actor="owner", privileged=True)
+
+    def walk(self, kind, item, upto=None, gates=()):
+        """Enter and exit every active stage of the kind (to `upto`, exclusive), deciding the named gates after the
+        stage that carries them."""
+        self.green()
+        ce.cmd_start(self.repo, kind, item, "ask", "S")
+        prof = self.engine.profile(kind)
+        for s in ce.active_stages(prof, ce.conditions(self.repo, item)):
+            if s["name"] == upto:
+                return
+            ce.ledger_append(self.repo, item, "stage.entered", {"stage": s["name"]})
+            ce.ledger_append(self.repo, item, "stage.exited", {"stage": s["name"]})
+            for g in gates:
+                if s.get("gate") == g or (s["name"] == "release" and g == "baseline"):
+                    self.decide(item, g)
+
+    def test_refuses_until_the_last_stage_exits_and_nothing_is_pending(self):
+        self.walk("hotfix", "HOT-1", upto="learn")
+        with self.assertRaisesRegex(ce.UserError, "last stage \\(learn\\) has not exited"):
+            ce.complete(self.repo, "HOT-1")
+        ce.ledger_append(self.repo, "HOT-1", "stage.entered", {"stage": "learn"})
+        ce.ledger_append(self.repo, "HOT-1", "stage.exited", {"stage": "learn"})
+        ce.ledger_append(self.repo, "HOT-1", "action.requested", {"action": "push"})
+        with self.assertRaisesRegex(ce.UserError, "waiting for CI: push"):
+            ce.complete(self.repo, "HOT-1")
+        self.assertFalse(ce.derive(self.repo, "HOT-1")["completed"])
+        self.assertEqual(sorted(p.name for p in self.repo.work.iterdir()), ["HOT-1"])        # nothing was created
+
+    def test_hotfix_opens_its_post_hoc_bugfix_item_once(self):
+        self.walk("hotfix", "HOT-1")
+        self.write("HOT-1", "10-frame.md", "# HOT-1 · Reproduction\n\n## Symptom\nCheckout returns 500 for EU cards.\n")
+        (self.repo.baseline / "backlog.md").write_text("# Backlog\n\n| Order | Id (reserved) | Kind | Title | Why now | Depends on | Size (guess) | Status |\n"
+                                                      "| --- | --- | --- | --- | --- | --- | --- | --- |\n| 1 | BUG-1 | bugfix | reserved | — | — | S | ready |\n")
+        res = ce.complete(self.repo, "HOT-1")
+        self.assertEqual(res["actions"], [{"action": "create_item", "items": ["BUG-2"]}])   # past the reserved BUG-1
+        created = next(e for e in ce.ledger_read(self.repo, "BUG-2") if e["event"] == "item.created")
+        self.assertEqual((created["data"]["kind"], created["data"]["parent"]), ("bugfix", "HOT-1"))
+        ask = (self.repo.item_dir("BUG-2") / "00-ask.md").read_text()
+        self.assertIn("Post-hoc design and review of hotfix HOT-1", ask)
+        self.assertIn("Checkout returns 500 for EU cards.", ask)                         # ask_from: 10-frame.md
+        self.assertEqual(self.repo.current, "HOT-1")                                     # the new item does not take over
+        done = ce.ledger_read(self.repo, "HOT-1")[-1]
+        self.assertEqual((done["event"], done["data"]["actions"][0]["items"]), ("item.completed", ["BUG-2"]))
+        with self.assertRaisesRegex(ce.UserError, "already completed"):
+            ce.complete(self.repo, "HOT-1")
+
+    def test_spike_merges_only_an_approved_adr_and_requests_the_branch_actions(self):
+        self.walk("spike", "SPK-1")
+        adr = self.repo.item_dir("SPK-1") / "adr" / "ADR-001-queue.md"
+        adr.parent.mkdir(parents=True)
+        adr.write_text("<!-- concordia: kind=adr schema=1 -->\n# ADR-001 · Use a queue\n\n**Status:** proposed\n\n## Decision\nQueue it.\n")
+        (self.repo.baseline / "adr").mkdir(exist_ok=True)
+        (self.repo.baseline / "adr" / "ADR-001.md").write_text("# ADR-001 · Existing\n")
+        with self.assertRaisesRegex(ce.UserError, "decision gate is not approved"):
+            ce.complete(self.repo, "SPK-1", dry_run=True)
+        self.decide("SPK-1", "decision", "approve-with-changes")
+        res = ce.complete(self.repo, "SPK-1")
+        merged = self.repo.baseline / "adr" / "ADR-002-queue.md"
+        text = merged.read_text()
+        self.assertIn("# ADR-002 · Use a queue", text)
+        self.assertIn("**Status:** accepted", text)
+        self.assertIn("Accepted at the decision gate of SPK-1", text)
+        self.assertEqual([a["action"] for a in res["actions"]], ["merge_adr_to_baseline", "close_pr", "archive_branch"])
+        st = ce.derive(self.repo, "SPK-1")
+        self.assertTrue(st["completed"])
+        self.assertEqual([a["action"] for a in st["pending_actions"]], ["close-pr", "archive-branch"])   # CI executes them
+        req = next(e for e in ce.ledger_read(self.repo, "SPK-1") if e["event"] == "action.requested")
+        self.assertIs(req["data"]["merge"], False)
+        self.assertEqual(next(r for r in ce.status(self.repo) if r["id"] == "SPK-1")["waiting"], "ci: close-pr")
+
+    def test_backlog_chores_skip_closed_and_existing_items_and_dry_run_writes_nothing(self):
+        self.walk("discovery", "DISC-1")
+        ce.cmd_start(self.repo, "chore", "CHORE-2", "already started", "S", make_current=False)
+        (self.repo.baseline / "backlog.md").write_text(
+            "# Backlog\n\n| Order | Id (reserved) | Kind | Title | Why now | Depends on | Size (guess) | Status |\n"
+            "| --- | --- | --- | --- | --- | --- | --- | --- |\n"
+            "| 1 | CHORE-1 | chore | lint | done in DISC-1 | — | S | done |\n"
+            "| 2 | CHORE-2 | chore | tests | started | — | S | ready |\n"
+            "| 3 | CHORE-3 | chore | coverage floor | measures nothing yet | — | M | ready |\n"
+            "| 4 | FEAT-1 | feature | numbering | next feature | — | M | ready |\n")
+        before = ce.ledger_read(self.repo, "DISC-1")
+        plan = ce.complete(self.repo, "DISC-1", dry_run=True)
+        self.assertEqual(plan["actions"][0], {"action": "create_items_from_backlog", "items": ["CHORE-3"]})
+        self.assertEqual(ce.ledger_read(self.repo, "DISC-1"), before)
+        self.assertFalse(self.repo.item_dir("CHORE-3").exists())
+        ce.complete(self.repo, "DISC-1")
+        st = ce.derive(self.repo, "CHORE-3")
+        self.assertEqual((st["kind"], st["size"]), ("chore", "M"))
+        self.assertIn("coverage floor. Why now: measures nothing yet.", (self.repo.item_dir("CHORE-3") / "00-ask.md").read_text())
+
+    def test_charter_promotion_needs_the_frame_as_approved_and_the_baseline_gate(self):
+        self.walk("inception", "INC-1", gates=("frame",))
+        with self.assertRaisesRegex(ce.UserError, "baseline gate is not approved"):
+            ce.complete(self.repo, "INC-1", dry_run=True)
+        self.decide("INC-1", "baseline")
+        ce.ledger_append(self.repo, "INC-1", "stage.entered", {"stage": "frame"})    # the frame re-opened after its approval
+        for s in [s["name"] for s in ce.active_stages(self.engine.profile("inception"), ce.conditions(self.repo, "INC-1"))]:
+            ce.ledger_append(self.repo, "INC-1", "stage.exited" if s == "frame" else "stage.entered", {"stage": s})
+            if s != "frame":
+                ce.ledger_append(self.repo, "INC-1", "stage.exited", {"stage": s})
+        with self.assertRaisesRegex(ce.UserError, "no approved frame gate"):
+            ce.complete(self.repo, "INC-1", dry_run=True)
+
+    def test_only_the_lead_runs_complete(self):
+        hook = lambda agent: {"tool_name": "Bash", "agent_type": agent, "tool_input": {"command": "concordia complete INC-1"}}  # noqa: E731
+        self.assertIsNone(ce.guard_bash(self.repo, hook("concordia:lead")))
+        self.assertEqual(ce.guard_bash(self.repo, hook("concordia:implementer"))["hookSpecificOutput"]["permissionDecision"], "deny")
+
+    def test_profiles_may_name_only_known_actions(self):
+        from unittest import mock
+        prof = dict(self.engine.profile("chore"), on_complete=[{"action": "deploy_everything"}, {"action": "create_item", "kind": "epic"}])
+        with mock.patch.object(self.engine, "profile", return_value=prof):
+            probs = ce.profile_check(self.engine, "chore")
+        self.assertIn("on_complete: unknown action deploy_everything", probs)
+        self.assertIn("on_complete.create_item: kind must be one of the kinds", probs)
+
+
+class TestOwner(RepoCase):
+    def test_init_names_the_users_login_and_doctor_flags_a_placeholder(self):
+        self.assertIn("/docs/concordia/baseline/    @octo-owner", (self.root / ".github" / "CODEOWNERS").read_text())
+        self.assertIn("\nocto-owner\n", (self.repo.baseline / "approvers").read_text())
+        self.assertNotIn("iterum", (ENGINE / "repo-template" / ".github" / "CODEOWNERS").read_text())   # nobody's login ships
+        check = lambda: next(c for c in ce.doctor(self.repo, quick=True)["checks"] if c["check"] == "Gate approver named")  # noqa: E731
+        self.assertEqual(check()["result"], "green")
+        (self.repo.baseline / "approvers").write_text("{{owner}}\n")
+        self.assertEqual(check()["result"], "red")
+
+    def test_owner_falls_back_to_the_remote(self):
+        os.environ.pop("CONCORDIA_OWNER")
+        os.environ["CONCORDIA_CI"] = "1"                      # keeps gh out of it
+        try:
+            run(["git", "remote", "add", "origin", "git@github.com:acme-corp/shop.git"], self.root)
+            self.assertEqual(ce.owner_login(self.repo), "acme-corp")
+        finally:
+            os.environ.pop("CONCORDIA_CI")
+            os.environ["CONCORDIA_OWNER"] = "octo-owner"
+
+
+class TestReport(RepoCase):
+    def test_report_numbers_each_attempt_and_status_shows_the_size_and_completion(self):
+        self.start_feature()
+        for stage in ("frame", "frame", "design"):
+            ce.ledger_append(self.repo, "FEAT-1", "stage.entered", {"stage": stage})
+            ce.ledger_append(self.repo, "FEAT-1", "stage.exited", {"stage": stage})
+        rep = ce.report(self.repo, "FEAT-1")
+        self.assertEqual([(t["stage"], t["attempt"]) for t in rep["timeline"]], [("frame", 1), ("frame", 2), ("design", 1)])
+        row = next(r for r in ce.status(self.repo) if r["id"] == "FEAT-1")
+        self.assertEqual((row["size"], row["stage"]), ("M", "design"))
+        ce.ledger_append(self.repo, "FEAT-1", "item.completed", {})
+        self.assertEqual(next(r for r in ce.status(self.repo) if r["id"] == "FEAT-1")["stage"], "done")
 
 
 class TestWrappersFailSafe(RepoCase):
