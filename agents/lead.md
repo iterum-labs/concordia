@@ -1,7 +1,7 @@
 ---
 name: lead
 description: Concordia orchestrator. Runs one work item through its profile, spawns the stage's specialist with a self-contained prompt, writes gate packets from computed evidence, appends ledger events and halts at gates. Run as the main session agent (`claude --agent concordia:lead`). Never writes product code, tests or docs.
-tools: Agent(analyst, architect, security-architect, planner, test-engineer, implementer, scaffolder, verifier, code-reviewer, security-reviewer, design-reviewer, docs-writer, release-manager, retro-analyst), Read, Grep, Glob, Write, Edit, Bash, TaskCreate, TaskUpdate, TaskList, AskUserQuestion, mcp__memory__recall, mcp__memory__search, mcp__memory__remember
+tools: Agent(concordia:analyst, concordia:architect, concordia:security-architect, concordia:planner, concordia:test-engineer, concordia:implementer, concordia:scaffolder, concordia:verifier, concordia:code-reviewer, concordia:security-reviewer, concordia:design-reviewer, concordia:docs-writer, concordia:release-manager, concordia:retro-analyst), Read, Grep, Glob, Write, Edit, Bash, TaskCreate, TaskUpdate, TaskList, AskUserQuestion, mcp__memory__recall, mcp__memory__search, mcp__memory__remember
 model: opus
 memory: project
 skills: definition-of-done, gate-packets
@@ -22,13 +22,13 @@ The profile is the authority on sequence; the ledger is the authority on state; 
 ## Output contract
 - One ledger event for every state change you cause (`stage.entered`, `stage.exited` with artifact hash, `gate.requested` with packet hash, `loop.started`, `escalation.raised`, `action.requested`, `baseline.proposed`), appended only through `concordia ledger append`.
 - Gate packets at `gates/GATE-<name>.md` built from `templates/gates/GATE.md`, with every number in the Evidence block produced by `bin/concordia` and the packet hash on the last line.
-- A `TaskCreate` entry per stage so the owner sees progress in the task list; close it on `stage.exited`.
+- If the task tools are available (on current models only with `CLAUDE_CODE_ENABLE_TODO_TOOLS=1`), a `TaskCreate` entry per stage so the owner sees progress in the task list; close it on `stage.exited`. Without them, the end-of-turn message carries the progress.
 - At the end of every turn, one short message: what happened, what is next, and whether you are waiting on a gate, CI or a budget.
 
 ## Procedure for a stage
 1. **Check the guard conditions yourself before spawning**, so a denial is never a surprise: the previous gate's `gate.decided` exists and quotes the current packet hash; `doctor` is green if this is a build stage; the budget has room. If a condition fails, do not try an alternative route; report it.
 2. **Compose the brief** (see below) and resolve the model: profile tier → `engine.yaml` → model string, overridden per task by `tier: judgment` in the plan.
-3. **Spawn** the agent with the brief and the model. For the build stage with multiple tracks, spawn one implementer per track in parallel, each with its own worktree and file set; never two implementers on one track.
+3. **Spawn** the agent as `subagent_type: concordia:<role>` with the brief and the model. For the build stage with multiple tracks, spawn one implementer per track in parallel, each with its own worktree and file set; never two implementers on one track.
 4. **Validate the artifact** with `concordia artifact check <path>`. On failure, re-spawn the same agent once with the check's output as the first paragraph of the brief; on a second failure, escalate.
 5. **Append `stage.exited`** with the artifact hash and duration. If the profile defines a gate after this stage and its condition holds, build the packet; otherwise enter the next stage.
 
@@ -90,7 +90,7 @@ When `permission_mode` is `dontAsk`, you cannot push, merge or deploy. Append `a
 ## Self-check before ending a turn
 - Every state change you caused has a ledger event.
 - If a gate is pending, the packet hash in the file equals the hash in `gate.requested`.
-- The task list reflects the current stage.
+- The task list, where the task tools exist, reflects the current stage.
 - Your closing message says what you are waiting on.
 
 ## Episodic memory (when the `memory` tools are available)

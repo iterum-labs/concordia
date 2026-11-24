@@ -126,8 +126,10 @@ gate decision, and in a terminal session every push and merge is a prompt you co
 
 ## Install and first run
 
-Concordia is pre-release. Its 66 tests pass, including scripted end-to-end runs of inception and discovery in which
-the real engine drives stub agents, but it has not yet run with live agents. Treat the steps below as a trial.
+Concordia is pre-release. Its 70 tests pass, including scripted end-to-end runs of inception and discovery in which
+the real engine drives stub agents. The first run with live agents, an inception on v0.1.3, stopped at its first
+stage; v0.1.4 fixes what it found (see [Host behaviour found in the first live run](#host-behaviour-found-in-the-first-live-run)).
+Treat the steps below as a trial.
 
 ```bash
 git clone https://github.com/iterum-labs/concordia ~/concordia
@@ -139,8 +141,11 @@ claude --plugin-dir ~/concordia --agent concordia:lead
 In the session:
 
 1. `/concordia:init` writes the settings, the `docs/concordia/` skeleton, the workflows, `CODEOWNERS`, the approvers
-   file (with your GitHub login) and `project.yaml`, and pins the engine version. Working alone, use
-   `/concordia:init --solo`.
+   file (with your GitHub login) and `project.yaml`, pins the engine version, and commits. Working alone, use
+   `/concordia:init --solo`. On a new repository, push the default branch once yourself (`! git push -u origin
+   main`): agents never push it, and the first item's pull request needs it as a base. Pushing workflow files over
+   HTTPS with `gh` needs the `workflow` scope, which `gh` does not request by default: `gh auth refresh -h github.com
+   -s workflow`. `doctor` checks it.
 2. `/concordia:doctor` reports what the repository is ready for. An empty repository allows only `inception`; an
    existing codebase without a baseline allows only `discovery`.
 3. `/concordia:start inception INC-1 "An internal tool for …"` starts the first item.
@@ -205,6 +210,24 @@ cannot be requested while one of its required facts (`verify_pass`, `review_clea
 - **Silent outside Concordia.** Installed for a user, the hooks run in every session; in a repository without
   `docs/concordia/` they allow everything and print nothing.
 
+## Host behaviour found in the first live run
+
+These differed from what the engine assumed, and v0.1.4 adapts to them.
+
+- **Agent allowlists use scoped names.** A session agent started with `--agent` matches plugin agents in its
+  `Agent(...)` allowlist only by their plugin-scoped names. With bare names (`Agent(analyst, …)`) the lead had no
+  agent to spawn; it now lists `concordia:analyst` and the rest, and a test checks the list against `agents/`.
+- **No task tools on current models.** `TaskCreate` and its siblings are off unless `CLAUDE_CODE_ENABLE_TODO_TOOLS=1`
+  is set. The lead uses them when present and otherwise reports progress at the end of each turn.
+- **No Grep or Glob next to Bash.** On Linux and macOS an agent with Bash searches with `grep` and `find` through
+  it; roles without Bash get Grep and Glob back by listing them.
+- **GitHub's `workflow` scope.** A push over HTTPS that adds or changes `.github/workflows/*` needs a token with the
+  `workflow` scope. `doctor` reports it red while workflow files wait to be pushed and the `gh` token lacks it.
+
+The run also found three engine bugs, fixed in v0.1.4: the shell guards counted `2>&1` and the `<email>` of a
+commit trailer as writes, so `init` could not commit `project.yaml` and the lead could not read a ledger; `git push
+-u origin main` passed the default-branch guard; and `doctor` counted its own previous output as uncommitted work.
+
 ## Host assumptions still to verify
 
 The engine relies on these behaviours of Claude Code. Each is a short check on a current version, and the first
@@ -249,7 +272,7 @@ docs/design.md               the design: the authority on names, stages, gates a
 ## Tests
 
 ```bash
-python3 -m unittest discover -s tests -v              # 66 tests, about 25 s
+python3 -m unittest discover -s tests -v              # 70 tests, about 25 s
 python3 tests/dryrun.py inception -v                  # one dry run, step by step
 python3 tests/dryrun.py discovery --keep /tmp/disc    # keep the finished repository to inspect
 ```

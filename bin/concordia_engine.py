@@ -35,7 +35,7 @@ except ImportError:  # pragma: no cover
     sys.stderr.write("concordia: PyYAML is required (pip install pyyaml)\n")
     sys.exit(1)
 
-ENGINE_VERSION = "0.1.3"
+ENGINE_VERSION = "0.1.4"
 STAGES = ["frame", "design", "plan", "build", "verify", "review", "release", "learn"]
 KINDS = ["feature", "bugfix", "refactor", "spike", "hotfix", "chore", "inception", "discovery"]
 PREFIX = {"feature": "FEAT", "bugfix": "BUG", "refactor": "REF", "spike": "SPK", "hotfix": "HOT",
@@ -1341,6 +1341,8 @@ def doctor(repo: Repo, quick: bool = False) -> dict:
     elif ok is False:
         detail += " · working alone, or no branch protection on this plan? set github.protection: solo in docs/concordia/project.yaml"
     add("Branch protection: required check + review", ok, detail)
+    ok, detail = workflow_push_scope(repo, quick)
+    add("Push credentials may update workflow files", ok, detail)
     staging = (caps.get("environments") or {}).get("staging") or {}
     if staging.get("url") and not quick:
         try:
@@ -1358,7 +1360,10 @@ def doctor(repo: Repo, quick: bool = False) -> dict:
         probs = memory_settings_problems(repo)
         add("Memory settings keep judging roles cold", not probs,
             "; ".join(probs) + " (run concordia init to merge them)" if probs else "")
-    dirty = git(repo.root, "status", "--porcelain")
+    # doctor's own outputs from an earlier run are not changes: every run rewrites them
+    own = {"docs/concordia/readiness.json", "docs/concordia/baseline/readiness.md"}
+    status = sh(["git", "status", "--porcelain", "-uall"], cwd=repo.root).stdout
+    dirty = "\n".join(line for line in status.splitlines() if line[3:] not in own)
     add("Worktree clean", not dirty, f"{len(dirty.splitlines())} changed paths: " + ", ".join(line.split(None, 1)[-1] for line in dirty.splitlines()[:3]) if dirty else "")
     hard = [c for c in checks if c["result"] == "red"]
     code_present = False
@@ -1423,6 +1428,39 @@ def branch_protection(repo: Repo, quick: bool = False) -> tuple[bool | None, str
         return None, "unparseable response"
     ok = bool(prot.get("required_status_checks")) and (prot.get("required_pull_request_reviews") or {}).get("required_approving_review_count", 0) >= 1
     return ok, "checks and ≥1 review" if ok else "missing required checks or reviews"
+
+
+def workflow_push_scope(repo: Repo, quick: bool = False) -> tuple[bool | None, str]:
+    """GitHub refuses a push over HTTPS that adds or changes `.github/workflows/*` when the OAuth token lacks the
+    `workflow` scope, and gh does not request that scope by default. Red only while workflow changes wait to be
+    pushed; SSH remotes and other credential helpers are not checked."""
+    url = git(repo.root, "remote", "get-url", "origin")
+    if not url:
+        return True, "no origin remote yet"
+    if not url.startswith("https://"):
+        return True, "SSH remote: token scopes do not apply"
+    if not url.startswith("https://github.com/"):
+        return None, "HTTPS remote outside github.com; not checked"
+    if "gh auth git-credential" not in git(repo.root, "config", "--get-urlmatch", "credential.helper", "https://github.com"):
+        return None, "HTTPS remote without gh as credential helper; its token needs the workflow scope"
+    if quick or not shutil.which("gh"):
+        return None, "gh not available or --quick"
+    cp = sh(["gh", "auth", "status", "--hostname", "github.com"], cwd=repo.root, timeout=30)
+    scopes = re.search(r"Token scopes:\s*(.*)", cp.stdout + cp.stderr)
+    if not scopes:
+        return None, "token scopes unknown (fine-grained token, or gh is not logged in)"
+    if "'workflow'" in scopes.group(1):
+        return True, "gh token has the workflow scope"
+    remote = git(repo.root, "symbolic-ref", "--short", "refs/remotes/origin/HEAD") or next(
+        (f"origin/{b}" for b in DEFAULT_BRANCHES if git(repo.root, "rev-parse", "--verify", "-q", f"refs/remotes/origin/{b}")), "")
+    if remote:
+        pending = sh(["git", "diff", "--quiet", remote, "HEAD", "--", ".github/workflows"], cwd=repo.root).returncode != 0
+    else:
+        pending = bool(git(repo.root, "ls-files", ".github/workflows"))
+    fix = "run `gh auth refresh -h github.com -s workflow`"
+    if pending:
+        return False, f"gh token lacks the workflow scope and workflow files are not on GitHub yet, so the push will be refused: {fix}"
+    return None, f"gh token lacks the workflow scope; a later engine upgrade that changes workflows will need it: {fix}"
 
 
 def cmd_init(repo: Repo, force_settings: bool = False, solo: bool = False) -> list[str]:
@@ -2429,6 +2467,46 @@ def _expected_stage_cost(repo: Repo, kind: str, stage: str, default: int) -> int
     return default
 
 
+DEFAULT_BRANCHES = ("main", "master")
+PUSH_OPTS_WITH_VALUE = ("-o", "--push-option", "--repo", "--receive-pack", "--exec")
+
+
+def pushes_default_branch(cmd: str, current: str) -> bool:
+    """Whether any `git push` in a shell command can update main or master. Options are skipped wherever they stand
+    (`git push -u origin main` names main as much as `git push origin main`); the first other word is the remote and
+    the rest are refspecs, whose destination is the part after `:`. `HEAD` and a push without refspecs mean the
+    current branch; `--all` and `--mirror` push every branch."""
+    for m in re.finditer(r"\bgit\s+push\b([^;&|\n]*)", cmd):
+        words, skip = [], False
+        for tok in m.group(1).split():
+            if skip:
+                skip = False
+            elif tok in ("--all", "--mirror"):
+                return True
+            elif tok in PUSH_OPTS_WITH_VALUE:
+                skip = True
+            elif not tok.startswith("-") and not re.match(r"\d*[<>]", tok):
+                words.append(tok.strip("'\""))
+        refspecs = words[1:]
+        if not refspecs and current in DEFAULT_BRANCHES:
+            return True
+        for spec in refspecs:
+            dst = spec.lstrip("+").split(":")[-1].removeprefix("refs/heads/")
+            if (current if dst == "HEAD" else dst) in DEFAULT_BRANCHES:
+                return True
+    return False
+
+
+def shell_writes(low: str) -> bool:
+    """Whether a lower-cased shell command contains a write: an output redirection or a command that changes files.
+    Forms that cannot write a file are removed first: duplicating or closing a descriptor (`2>&1`, `>&2`), a redirect
+    to /dev/null, and an email address in angle brackets at the end of a line (a commit trailer)."""
+    low = re.sub(r"\d*>&[\d-]", " ", low)
+    low = re.sub(r"(&|\d)?>>?\s*/dev/null\b", " ", low)
+    low = re.sub(r"<[^<>\s]+@[^<>\s]+>(?=[ \t]*(?:$|['\"]))", " ", low, flags=re.M)
+    return bool(re.search(r"(>|\btee\b|sed\s+-i|\brm\b|\bmv\b|\btruncate\b|\bcp\b)", low))
+
+
 def guard_bash(repo: Repo, hook: dict) -> dict | None:
     cmd = ((hook.get("tool_input") or {}).get("command") or "").strip()
     if not cmd:
@@ -2437,11 +2515,8 @@ def guard_bash(repo: Repo, hook: dict) -> dict | None:
     # git safety
     if re.search(r"\bgit\s+push\b", low) and re.search(r"(--force\b|\s-f\b|--force-with-lease)", low):
         return deny("force push is never allowed")
-    if re.search(r"\bgit\s+push\b", low):
-        target = re.search(r"git\s+push\s+\S+\s+(?:\S+:)?(main|master)\b", low)
-        cur = git(repo.root, "rev-parse", "--abbrev-ref", "HEAD")
-        if target or (cur in ("main", "master") and not re.search(r"git\s+push\s+\S+\s+\S+", low)):
-            return deny("pushing to the default branch is never allowed; work happens on the item branch and merges through a PR")
+    if re.search(r"\bgit\s+push\b", low) and pushes_default_branch(cmd, git(repo.root, "rev-parse", "--abbrev-ref", "HEAD")):
+        return deny("pushing to the default branch is never allowed; work happens on the item branch and merges through a PR")
     if "--no-verify" in low:
         return deny("--no-verify bypasses hooks; not allowed")
     if re.search(r"\bgit\s+reset\s+--hard\b", low) or re.search(r"\bgit\s+checkout\s+--\s+\.", low):
@@ -2451,13 +2526,13 @@ def guard_bash(repo: Repo, hook: dict) -> dict | None:
             if tok in ("/", "~", ".", "..", "*", "./", "../") or tok.rstrip("/") == str(repo.root) or ".." in tok:
                 return deny("recursive delete of the repo, its parents or home is not allowed")
     # ledger integrity
-    if "ledger.jsonl" in low and re.search(r"(>|>>|\btee\b|sed\s+-i|\brm\b|\bmv\b|\btruncate\b|\bcp\b)", low):
+    if "ledger.jsonl" in low and shell_writes(low):
         return deny("ledger.jsonl is append-only through `concordia ledger append`")
     if re.search(r"concordia\s+ledger\s+gate\b", low) or re.search(r"ledger\s+append.*(gate\.decided|action\.executed)", low):
         return deny("gate decisions and executed actions are recorded only by the owner (/concordia:gate) or CI")
-    if "state.json" in low and re.search(r"(>|>>|\btee\b|sed\s+-i|\brm\b)", low):
+    if "state.json" in low and shell_writes(low):
         return deny("state.json is derived; run `concordia ledger derive`")
-    if "project.yaml" in low and re.search(r"(>|>>|\btee\b|sed\s+-i|\brm\b|\bmv\b|\btruncate\b|\bcp\b)", low):
+    if "project.yaml" in low and shell_writes(low):
         return deny("docs/concordia/project.yaml holds the owner's settings; only the owner changes it")
     if re.search(r"concordia\s+complete\b", low) and hook.get("agent_type") and role_of(hook.get("agent_type")) != "lead":
         return deny("only the lead finishes an item (`concordia complete`)")
