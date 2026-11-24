@@ -3,7 +3,7 @@
 # repo tightens budgets in its quality bar.
 
 schema: 1
-engine_version: 0.1.0
+engine_version: 0.1.1
 
 tiers:                               # profile stage tier → model passed on the spawn call
   judgment: opus                     # or fable where the plan offers it
@@ -51,11 +51,14 @@ headless:
   resume_workflow: concordia-resume.yml
   gates_workflow: concordia-gates.yml
 
-memory:
-  adapter: auto                      # auto: enabled when doctor detects the memory MCP server; off: never
-  briefing_skip_roles: [verifier, code-reviewer, security-reviewer, design-reviewer]
-  checkpoint_on_stage_exit: true
-  feedback_from: [verify, review]
+memory:                              # the optional agent-memory server (design: Memory); the engine runs identically without it
+  adapter: auto                      # auto: on when doctor finds the server and a new enough CLI; off: never. Always off in CI
+  min_cli_version: "0.3.0"           # `agent-memory apply`, items, named checkpoints, bulk resolve
+  briefing_skip_roles: [verifier, code-reviewer, security-reviewer, design-reviewer]   # init → AGENT_MEMORY_BRIEFING_SKIP
+  briefing_tokens: { implementer: 600, test-engineer: 600, scaffolder: 600, "*": 2000 }  # init → AGENT_MEMORY_BRIEFING_TOKENS
+  checkpoint_on_stage_exit: true     # `<ID>:<stage>:exit`, plus `<ID>:<stage>:enter` as the restore point for a re-run
+  feedback_from: [verify, review]    # failing criteria and open findings become feedback; passes and closures resolve it
+  feedback_severities: [blocker, major]
   rollback_only_on: [gate_reject, budget_cut_scope]
 
 rubric:

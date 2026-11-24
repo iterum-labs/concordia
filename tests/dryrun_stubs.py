@@ -1077,7 +1077,7 @@ def inc_charter_from_frame(run: DryRun, frame: str) -> str:
     """)
 
 
-def inception_run(keep: Path | None = None, verbose: bool = False) -> DryRun:
+def inception_run(keep: Path | None = None, verbose: bool = False, memory: str | None = None) -> DryRun:
     stubs = {
         "analyst": inc_analyst, "architect": inc_architect, "security-architect": inc_security_architect,
         ("design", "design-reviewer"): inc_design_reviewer_stage, "planner": inc_planner,
@@ -1090,7 +1090,7 @@ def inception_run(keep: Path | None = None, verbose: bool = False) -> DryRun:
     }
     decisions = {"design": ["reject:ADR-002 says nothing about two people editing roster.json at once; state the consequence or choose a store with locking", "approve"]}
     return DryRun("empty", "inception", INC, "Roster: who is on call this week; stdlib Python CLI; one JSON file; one part-time maintainer",
-                  stubs, decisions, keep=keep, verbose=verbose)
+                  stubs, decisions, keep=keep, verbose=verbose, memory=memory)
 
 
 # =============================================================================== discovery · DISC-1

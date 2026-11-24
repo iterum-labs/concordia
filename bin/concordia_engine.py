@@ -19,6 +19,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -33,7 +34,7 @@ except ImportError:  # pragma: no cover
     sys.stderr.write("concordia: PyYAML is required (pip install pyyaml)\n")
     sys.exit(1)
 
-ENGINE_VERSION = "0.1.0"
+ENGINE_VERSION = "0.1.1"
 STAGES = ["frame", "design", "plan", "build", "verify", "review", "release", "learn"]
 KINDS = ["feature", "bugfix", "refactor", "spike", "hotfix", "chore", "inception", "discovery"]
 PREFIX = {"feature": "FEAT", "bugfix": "BUG", "refactor": "REF", "spike": "SPK", "hotfix": "HOT",
@@ -453,6 +454,7 @@ def ledger_append(repo: Repo, item: str, event: str, data: dict | None = None, a
         fh.write(json.dumps(ev, sort_keys=True) + "\n")
     if item != "baseline":
         write_json(repo.item_dir(item) / "state.json", derive(repo, item))
+        memory_sync(repo, item, ev)
     return ev
 
 
@@ -586,6 +588,212 @@ def gate_decide(repo: Repo, item: str, gate: str, decision: str, note: str, surf
         # doctor reads the baseline's own ledger; the item's ledger keeps the packet-bound copy
         ledger_append(repo, "baseline", "gate.decided", {**data, "item": item}, actor=actor, privileged=True)
     return ev
+
+
+# ----------------------------------------------------------------------------- memory adapter
+# The optional episodic memory (the agent-memory server, design: Memory). The engine records it at stage boundaries
+# itself, from the artifacts, so nothing depends on the lead remembering to: a checkpoint at every stage entry and exit,
+# verify failures and open blocking review findings as feedback (resolved when they pass or close), and a rollback to
+# the stage's entry when a gate rejection or a budget cut re-runs it. It never writes a ledger event and never fails
+# the command that triggered it: with the server absent, off, or broken, every ledger event is identical.
+MEMORY_MIN_VERSION = "0.3.0"
+MEMORY_AGENT = "concordia"
+
+
+def _version_tuple(v: str) -> tuple[int, ...]:
+    return tuple(int(x) for x in re.findall(r"\d+", v)[:3]) or (0,)
+
+
+def memory_command() -> list[str] | None:
+    """The agent-memory CLI: CONCORDIA_MEMORY_CMD (tests, non-PATH installs), else `agent-memory` on PATH."""
+    if os.environ.get("CONCORDIA_MEMORY_CMD"):
+        return shlex.split(os.environ["CONCORDIA_MEMORY_CMD"])
+    exe = shutil.which("agent-memory")
+    return [exe] if exe else None
+
+
+def memory_probe(repo: Repo) -> dict:
+    """What doctor reports: is the server configured for Claude Code, is the CLI new enough, may the adapter run."""
+    cfg = repo.engine.config.get("memory") or {}
+    configured = os.environ.get("CONCORDIA_MEMORY_SERVER") == "1"    # "1" forces present, "0" absent (tests, CI images)
+    claude_json = Path.home() / ".claude.json"
+    if not configured and os.environ.get("CONCORDIA_MEMORY_SERVER") != "0" and claude_json.exists():
+        configured = "agent-memory" in claude_json.read_text(encoding="utf-8", errors="ignore")
+    out = {"configured": configured, "version": None, "adapter": False}
+    if cfg.get("adapter", "auto") == "off":
+        out["detail"] = "adapter off in engine.yaml"
+        return out
+    if not configured:
+        out["detail"] = "absent; adapter off"
+        return out
+    cmd = memory_command()
+    if cmd:
+        cp = sh([*cmd, "version"], cwd=repo.root, timeout=15)
+        out["version"] = cp.stdout.strip() if cp.returncode == 0 else None
+    need = cfg.get("min_cli_version", MEMORY_MIN_VERSION)
+    if not out["version"] or _version_tuple(out["version"]) < _version_tuple(need):
+        out["detail"] = (f"server configured, but the agent-memory CLI is {out['version'] or 'not on PATH'}; "
+                         f"the adapter needs {need} or later and stays off")
+        return out
+    missing = [p.get("root") for p in repo.capabilities.get("packages") or []
+               if isinstance(p, dict) and p.get("root") and not (repo.root / p["root"] / ".agent-memory").is_file()]
+    if missing:
+        out["detail"] = ("adapter off until each package has a committed .agent-memory marker (memories are keyed per "
+                         "package): missing in " + ", ".join(missing))
+        return out
+    out["adapter"] = True
+    out["detail"] = f"present (agent-memory {out['version']}); adapter on"
+    return out
+
+
+def memory_settings_problems(repo: Repo) -> list[str]:
+    """The repository settings the memory server needs before it may run here: judging roles start cold (no briefing),
+    and memory rollback is the engine's alone."""
+    cfg = repo.engine.config.get("memory") or {}
+    settings = read_json(repo.root / ".claude" / "settings.json", {}) or {}
+    skip = {r.strip() for r in str((settings.get("env") or {}).get("AGENT_MEMORY_BRIEFING_SKIP", "")).split(",")}
+    problems = [f"AGENT_MEMORY_BRIEFING_SKIP lacks concordia:{r}" for r in cfg.get("briefing_skip_roles") or []
+                if f"concordia:{r}" not in skip]
+    if "mcp__memory__rollback" not in set((settings.get("permissions") or {}).get("deny") or []):
+        problems.append("deny rule mcp__memory__rollback missing")
+    return problems
+
+
+def memory_settings_env(engine: Engine, existing: dict) -> dict:
+    """The env block init merges into .claude/settings.json, from engine.yaml: required skips are added to whatever the
+    repository already lists; a budget the repository set is kept."""
+    cfg = engine.config.get("memory") or {}
+    env = dict(existing or {})
+    skip = [r.strip() for r in str(env.get("AGENT_MEMORY_BRIEFING_SKIP", "")).split(",") if r.strip()]
+    for r in cfg.get("briefing_skip_roles") or []:
+        if f"concordia:{r}" not in skip:
+            skip.append(f"concordia:{r}")
+    if skip:
+        env["AGENT_MEMORY_BRIEFING_SKIP"] = ",".join(skip)
+    tokens = cfg.get("briefing_tokens") or {}
+    if tokens and "AGENT_MEMORY_BRIEFING_TOKENS" not in env:
+        env["AGENT_MEMORY_BRIEFING_TOKENS"] = ",".join(f"{r if r == '*' else 'concordia:' + r}={n}" for r, n in tokens.items())
+    return env
+
+
+def memory_enabled(repo: Repo) -> bool:
+    cfg = repo.engine.config.get("memory") or {}
+    if cfg.get("adapter", "auto") == "off" or os.environ.get("CONCORDIA_CI") == "1":
+        return False
+    return bool((read_json(repo.docs / "readiness.json", {}) or {}).get("memory_server")) and bool(memory_command())
+
+
+def _detail(md: str, rid: str, limit: int = 1200) -> str:
+    """The text under a heading that is exactly `rid` (e.g. `### AC-2` in Failures in detail)."""
+    lines = strip_comments(md).splitlines()
+    for i, line in enumerate(lines):
+        m = re.match(r"^(#{1,6})\s+(.+?)\s*$", line)
+        if m and m.group(2).strip() == rid:
+            out = []
+            for nxt in lines[i + 1:]:
+                h = re.match(r"^(#{1,6})\s+", nxt)
+                if h and len(h.group(1)) <= len(m.group(1)):
+                    break
+                out.append(nxt)
+            return " ".join(" ".join(out).split())[:limit]
+    return ""
+
+
+def _feedback_ops(repo: Repo, item: str, stage: str) -> list[dict]:
+    cfg = repo.engine.config.get("memory") or {}
+    ops: list[dict] = []
+    rel = norm(repo.item_dir(item), repo.root)
+    if stage == "verify":
+        md = repo.artifact(item, "50-verify.md")
+        for r in rows(table_under(md, "Criteria")):
+            rid, verdict = col(r, "id"), _word(col(r, "verdict"))
+            if not ID_RE.fullmatch(rid or ""):
+                continue
+            if verdict.startswith("pass"):
+                ops.append({"op": "resolve", "agent": MEMORY_AGENT, "tags": [rid.lower()], "item": item,
+                            "note": f"{rid} passed verification ({rel}/50-verify.md)."})
+                continue
+            parts = [f"{rid} {verdict or 'blocked'} at verification.", f"Steps: {col(r, 'steps and inputs', 'steps')}.",
+                     f"Observed: {col(r, 'observed')}.", f"Environment: {col(r, 'environment')}."]
+            if d := _detail(md, rid):
+                parts.append(f"Detail: {d}")
+            parts.append(f"Source: {rel}/50-verify.md.")
+            ops.append({"op": "remember", "kind": "feedback", "agent": f"{MEMORY_AGENT}:verifier", "item": item,
+                        "key": f"{item}:verify:{rid}", "tags": [rid.lower(), "verify"], "content": " ".join(parts)})
+    elif stage == "review":
+        severities = {s.lower() for s in cfg.get("feedback_severities") or ["blocker", "major"]}
+        md = repo.artifact(item, "60-review.md")
+        for t in tables(md):
+            for r in rows(t):
+                rid = col(r, "id")
+                if not re.fullmatch(r"F-\d+", rid or ""):
+                    continue
+                sev, status = _word(col(r, "severity")), _word(col(r, "status"))
+                if status not in ("", "open", "regressed"):
+                    ops.append({"op": "resolve", "agent": MEMORY_AGENT, "tags": [rid.lower()], "item": item,
+                                "note": f"{rid} {status} in review ({rel}/60-review.md)."})
+                elif sev in severities:
+                    fix = col(r, "smallest fix")
+                    content = (f"{rid} ({sev}, {status or 'open'}) at {col(r, 'file:line') or 'n/a'}: "
+                               f"{col(r, 'problem', 'exploit sketch', 'category / cwe')}. "
+                               + (f"Why it matters: {col(r, 'why it matters')}. " if col(r, 'why it matters') else "")
+                               + (f"Smallest fix: {fix}. " if fix else "") + f"Source: {rel}/60-review.md.")
+                    ops.append({"op": "remember", "kind": "feedback", "agent": f"{MEMORY_AGENT}:review", "item": item,
+                                "key": f"{item}:review:{rid}", "tags": [rid.lower(), "review", sev], "content": content})
+    return ops
+
+
+def memory_ops(repo: Repo, item: str, ev: dict) -> list[dict]:
+    """The operations one ledger event implies. Pure: reads the event, the ledger and the artifacts."""
+    cfg = repo.engine.config.get("memory") or {}
+    e, d = ev.get("event"), ev.get("data") or {}
+    stage = d.get("stage")
+    if e not in ("stage.entered", "stage.exited") or stage not in STAGES:
+        return []
+    ops: list[dict] = []
+    if e == "stage.entered":
+        # Re-running a stage because the owner rejected its gate, or going back to frame to cut scope after the budget
+        # gate, rolls its memories back to the previous entry. Ordinary verify/review loops fix forward instead.
+        when = set(cfg.get("rollback_only_on") or [])
+        events = [x for x in ledger_read(repo, item) if x.get("seq", 0) < ev.get("seq", 0)]
+        prev = [i for i, x in enumerate(events) if x["event"] == "stage.entered" and (x.get("data") or {}).get("stage") == stage]
+        if prev:
+            decided = [x["data"] for x in events[prev[-1]:] if x["event"] == "gate.decided"]
+            if (("gate_reject" in when and any(x.get("decision") == "reject" for x in decided))
+                    or ("budget_cut_scope" in when and stage == "frame" and any(x.get("gate") == "budget" for x in decided))):
+                ops.append({"op": "rollback", "agent": MEMORY_AGENT, "to_checkpoint": f"{item}:{stage}:enter",
+                            "missing_ok": True, "keep_feedback": True})
+        if cfg.get("checkpoint_on_stage_exit", True):
+            ops.append({"op": "checkpoint", "agent": MEMORY_AGENT, "item": item, "label": f"{item}:{stage}:enter"})
+        return ops
+    if stage in (cfg.get("feedback_from") or []):
+        ops += _feedback_ops(repo, item, stage)
+    if cfg.get("checkpoint_on_stage_exit", True):
+        ops.append({"op": "checkpoint", "agent": MEMORY_AGENT, "item": item, "label": f"{item}:{stage}:exit"})
+    return ops
+
+
+def memory_sync(repo: Repo, item: str, ev: dict) -> None:
+    """Apply memory_ops through `agent-memory apply`. Never raises: memory is optional, so a failure is reported on
+    stderr and the command that appended the event still succeeds."""
+    try:
+        if not memory_enabled(repo):
+            return
+        ops = memory_ops(repo, item, ev)
+        if not ops:
+            return
+        cmd = memory_command() or []
+        cp = subprocess.run([*cmd, "apply", "--cwd", str(repo.root)], input=json.dumps({"ops": ops}),
+                            capture_output=True, text=True, timeout=60)
+        if cp.returncode != 0:
+            failed = []
+            try:
+                failed = [f"{r.get('op')}: {r.get('error')}" for r in json.loads(cp.stdout)["results"] if not r.get("ok")]
+            except (ValueError, KeyError, TypeError):
+                pass
+            sys.stderr.write("concordia: memory adapter: " + ("; ".join(failed) or (cp.stderr.strip() or f"exit {cp.returncode}")[:300]) + "\n")
+    except Exception as e:  # noqa: BLE001 - optional component; degrade loudly, never block the ledger
+        sys.stderr.write(f"concordia: memory adapter: {type(e).__name__}: {e}\n")
 
 
 # ----------------------------------------------------------------------------- artifacts
@@ -1112,11 +1320,14 @@ def doctor(repo: Repo, quick: bool = False) -> dict:
             add("Staging health endpoint reachable", False, str(e)[:120])
     else:
         add("Staging health endpoint reachable", None, "staging not configured" if not staging.get("url") else "--quick")
-    mem = os.environ.get("CONCORDIA_MEMORY_SERVER") == "1"
-    claude_json = Path.home() / ".claude.json"
-    if not mem and claude_json.exists():
-        mem = "agent-memory" in claude_json.read_text(encoding="utf-8", errors="ignore")
-    add("Memory server detected (optional)", True if mem else None, "present" if mem else "absent; adapter off")
+    probe = memory_probe(repo)
+    mem = probe["adapter"]
+    add("Memory server detected (optional)", True if mem else None, probe["detail"])
+    if probe["configured"]:
+        # The server's hooks brief every subagent whether or not the adapter runs; judging roles must start cold.
+        probs = memory_settings_problems(repo)
+        add("Memory settings keep judging roles cold", not probs,
+            "; ".join(probs) + " (run concordia init to merge them)" if probs else "")
     dirty = git(repo.root, "status", "--porcelain")
     add("Worktree clean", not dirty, f"{len(dirty.splitlines())} changed paths: " + ", ".join(line.split(None, 1)[-1] for line in dirty.splitlines()[:3]) if dirty else "")
     hard = [c for c in checks if c["result"] == "red"]
@@ -1167,6 +1378,9 @@ def cmd_init(repo: Repo, force_settings: bool = False) -> list[str]:
                     if rule not in have:
                         have.append(rule)
                 perms[key] = have
+            env = memory_settings_env(repo.engine, {**(frag.get("env") or {}), **(existing.get("env") or {})})
+            if env:
+                existing["env"] = env
             hooks = existing.setdefault("hooks", {})
             for ev, entries in (frag.get("hooks") or {}).items():
                 hooks.setdefault(ev, [])
@@ -1923,6 +2137,10 @@ def guard_bash(repo: Repo, hook: dict) -> dict | None:
         return deny("gate decisions and executed actions are recorded only by the owner (/concordia:gate) or CI")
     if "state.json" in low and re.search(r"(>|>>|\btee\b|sed\s+-i|\brm\b)", low):
         return deny("state.json is derived; run `concordia ledger derive`")
+    # episodic memory: the engine writes it at stage boundaries; agents reach it only through the MCP tools their role
+    # lists, so a judging role cannot read another role's briefing and nobody rolls memory back by hand
+    if re.search(r"(?<![\w./-])agent-memory\s+\w", low) or "memory.db" in low:
+        return deny("the agent-memory CLI and its database are the engine's; use the memory MCP tools your role has")
     # capability contract
     cmds = repo.capabilities.get("commands") or {}
     for name, spec in cmds.items():

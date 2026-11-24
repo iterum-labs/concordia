@@ -61,6 +61,8 @@ GOOD: P-2 | engine | add to rubric frame.md: "every criterion with a time or siz
 | From | To | Note |
 | --- | --- | --- |
 | episodic | role notes (`<role>/MEMORY.md`) | |
+| episodic decision without an ADR | baseline proposal (the ADR) | |
+| global preference not in conventions | conventions proposal | |
 | role notes | baseline proposal | |
 
 ## Open questions for the owner
