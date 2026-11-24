@@ -101,7 +101,8 @@ capability contract. It changes only through the baseline gate.
 
 **The roster** is fifteen agents. The lead orchestrates and holds no opinion about the code. The analyst, architect,
 security-architect and planner shape the work; the test-engineer, implementer and scaffolder build it; the verifier,
-code-reviewer, security-reviewer and design-reviewer judge it, with no tool that can edit a file; the docs-writer and
+code-reviewer, security-reviewer and design-reviewer judge it, with no tool that can edit a file (each one's final
+message is its verdict, which the engine writes into the file); the docs-writer and
 release-manager ship it; the retro-analyst turns each item's history into proposals for the next.
 
 ## Enforcement, layer by layer
@@ -110,7 +111,7 @@ Each rule lives at the lowest layer that can hold it, so a rule survives even if
 
 | Layer | Where | Holds |
 | --- | --- | --- |
-| L1 | Agent tool lists | Judging roles have no Edit or Write. Only the lead can start agents, and only the fixed roster. |
+| L1 | Agent tool lists | Judging roles have no Edit or Write; every other role can write its own output. Only the lead can start agents, and only the fixed roster. |
 | L2 | Plugin hooks (below) | Stage and gate order, path ownership, git safety, ledger integrity, artifact schemas, tests green at hand-over, budgets |
 | L3 | `.claude/settings.json`, written by `init` | Deny rules that hold even with the plugin disabled: no force push, no `--no-verify`, no edits to `.claude/`, the ledger, the lock or the project settings |
 | L4 | GitHub | Branch protection with a required CI check and review; `CODEOWNERS` on the baseline, settings and workflows |
@@ -126,9 +127,9 @@ gate decision, and in a terminal session every push and merge is a prompt you co
 
 ## Install and first run
 
-Concordia is pre-release. Its 70 tests pass, including scripted end-to-end runs of inception and discovery in which
+Concordia is pre-release. Its 78 tests pass, including scripted end-to-end runs of inception and discovery in which
 the real engine drives stub agents. The first run with live agents, an inception on v0.1.3, stopped at its first
-stage; v0.1.4 fixes what it found (see [Host behaviour found in the first live run](#host-behaviour-found-in-the-first-live-run)).
+stage; v0.1.4 and v0.1.5 fix what it found (see [Host behaviour found in the first live run](#host-behaviour-found-in-the-first-live-run)).
 Treat the steps below as a trial.
 
 ```bash
@@ -184,8 +185,8 @@ The slash commands, the hooks and the agents all work through this CLI.
 | `gate-guard` | Starting an agent | The role belongs to the current stage; the gate before it is approved with a matching packet hash; build stages need a green `doctor`; loop and rejection budgets |
 | `budget-guard` | Starting an agent | Spend so far plus the stage's expected cost stays within the item's budget, else the budget gate |
 | `git-guard` | Bash | No push to the default branch, no force, no `--no-verify`, no hard reset; the ledger is append-only; no agent records a gate decision; CI-only capabilities refused |
-| `path-guard` | Edit, Write, Read | Protected paths and secrets; the baseline is writable only by the entry kinds; each stage writes only its own outputs; parallel builders stay inside their file sets |
-| `artifact-guard` | A subagent stops | What it wrote passes `artifact check` |
+| `path-guard` | Edit, Write, Read | Protected paths and secrets; the baseline is writable only by the entry kinds; each stage writes only its own outputs; the roles that shape and learn write only under `docs/concordia/`; no agent, the lead included, edits a judge's output; parallel builders stay inside their file sets |
+| `artifact-guard` | A subagent stops | A judging role's final message is written into its section of the review file, the verification file, or `evidence/`; then what the role produced passes `artifact check` |
 | `test-guard` | A builder stops | Changed tests, then lint, pass in its working tree, or it is sent back with the failures |
 | `task-guard` | A task is completed | The task's declared test passes |
 | `cost-meter` | A subagent or the lead stops | Token usage from the transcript into the ledger, or `unknown` with the reason |
@@ -212,7 +213,7 @@ cannot be requested while one of its required facts (`verify_pass`, `review_clea
 
 ## Host behaviour found in the first live run
 
-These differed from what the engine assumed, and v0.1.4 adapts to them.
+These differed from what the engine assumed, and v0.1.4 and v0.1.5 adapt to them.
 
 - **Agent allowlists use scoped names.** A session agent started with `--agent` matches plugin agents in its
   `Agent(...)` allowlist only by their plugin-scoped names. With bare names (`Agent(analyst, …)`) the lead had no
@@ -223,10 +224,19 @@ These differed from what the engine assumed, and v0.1.4 adapts to them.
   it; roles without Bash get Grep and Glob back by listing them.
 - **GitHub's `workflow` scope.** A push over HTTPS that adds or changes `.github/workflows/*` needs a token with the
   `workflow` scope. `doctor` reports it red while workflow files wait to be pushed and the `gh` token lacks it.
+- **`memory` frontmatter is not read-only.** Claude Code's per-agent notes (`memory: project`) turn on Read, Write and
+  Edit, and keep the notes under `.claude/agent-memory/concordia-<role>/`, which the engine's own settings deny. Since
+  v0.1.5 no role sets it. The retro proposes role notes, you approve them in the PR, `concordia complete` writes
+  them, and the lead names a role's notes file in its brief.
 
 The run also found three engine bugs, fixed in v0.1.4: the shell guards counted `2>&1` and the `<email>` of a
 commit trailer as writes, so `init` could not commit `project.yaml` and the lead could not read a ledger; `git push
 -u origin main` passed the default-branch guard; and `doctor` counted its own previous output as uncommitted work.
+It also showed that ten roles had an output file and no Write tool: seven had been writing only through `memory`,
+the verifier and the release-manager only through the shell, and the planner could not write at all. Since v0.1.5 every role that does not judge lists Write
+and Edit (`path-guard` keeps the analyst, architect, security-architect, planner and retro-analyst inside
+`docs/concordia/`). The four judging roles still have neither: each ends with its verdict as its final message,
+and `artifact-guard` writes it.
 
 ## Host assumptions still to verify
 
@@ -272,7 +282,7 @@ docs/design.md               the design: the authority on names, stages, gates a
 ## Tests
 
 ```bash
-python3 -m unittest discover -s tests -v              # 70 tests, about 25 s
+python3 -m unittest discover -s tests -v              # 78 tests, about 25 s
 python3 tests/dryrun.py inception -v                  # one dry run, step by step
 python3 tests/dryrun.py discovery --keep /tmp/disc    # keep the finished repository to inspect
 ```

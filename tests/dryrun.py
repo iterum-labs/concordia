@@ -147,8 +147,10 @@ class DryRun:
         stub = self.stubs.get(key) or self.stubs.get(role)
         self.must(stub is not None, f"no stub for {key}")
         self.say(f"spawn {role} · {stage['name']}" + (f" · {action}" if action else "") + f" · attempt {self.attempt[stage['name']]}")
+        self.final = ""
         stub(self, self.attempt[stage["name"]])
-        hook = {"agent_type": f"concordia:{role}", "agent_id": f"dry-{role}-{self.attempt[stage['name']]}", "cwd": str(self.root)}
+        hook = {"agent_type": f"concordia:{role}", "agent_id": f"dry-{role}-{self.attempt[stage['name']]}", "cwd": str(self.root),
+                "last_assistant_message": self.final}
         problems = ce.stop_artifacts(self.repo, hook)
         self.must(not problems, f"artifact-guard rejected {role}'s output in {stage['name']}:\n  " + "\n  ".join(problems))
         problems = ce.stop_tests(self.repo, hook)
@@ -161,10 +163,16 @@ class DryRun:
             "tier": stage.get("tier", "execution"), "tokens": {"input": tokens, "output": tokens // 5, "cache_read": 0, "cache_write": 0},
             "wall_s": 60, "tool_calls": 12, "surface": "dryrun"})
 
+    def answer(self, role: str, text: str) -> None:
+        """A judging role has no Write: its final message is its output, which artifact-guard writes on stop."""
+        self.must(role in ce.JUDGING_ROLES, f"{role} writes its own files")
+        self.final = text
+
     def write(self, role: str, rel: str, text: str) -> Path:
         """A stub's Write goes through path-guard exactly as the agent's would."""
         p = self.root / rel
-        d = ce.guard_path(self.repo, {"tool_name": "Write", "tool_input": {"file_path": str(p)}, "cwd": str(self.root)})
+        d = ce.guard_path(self.repo, {"tool_name": "Write", "tool_input": {"file_path": str(p)}, "cwd": str(self.root),
+                                      "agent_type": f"concordia:{role}"})
         self.must(d is None, f"path-guard denied {role} writing {rel}: {(d or {}).get('hookSpecificOutput', {}).get('permissionDecisionReason')}")
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(text, encoding="utf-8")

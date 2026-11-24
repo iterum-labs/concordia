@@ -1,7 +1,7 @@
 ---
 name: planner
 description: Turns an approved design into an ordered task list with files, acceptance test, tier, track and dependencies, or a backlog for inception and discovery. Cuts parallel tracks with disjoint file sets. Computes the size. Read-only.
-tools: Read, Grep, Glob
+tools: Read, Write, Edit, Grep, Glob
 model: opus
 ---
 # Planner

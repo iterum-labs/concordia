@@ -17,6 +17,7 @@ from pathlib import Path
 from dryrun import DryRun
 
 W = "docs/concordia/work"
+JUDGING = {"verifier", "code-reviewer", "security-reviewer", "design-reviewer"}
 B = "docs/concordia/baseline"
 
 
@@ -418,7 +419,7 @@ def inc_security_architect(run: DryRun, attempt: int) -> None:
 
 
 def inc_design_reviewer_stage(run: DryRun, attempt: int) -> None:
-    run.write("design-reviewer", f"{W}/{INC}/evidence/design-review-{attempt}.md", dedent(f"""
+    run.answer("design-reviewer", dedent(f"""
     # Design review of the authored baseline · attempt {attempt}
 
     Strongest objection: ADR-002 says nothing about concurrent edits of the roster file.
@@ -796,7 +797,7 @@ def inc_verifier(run: DryRun, attempt: int) -> None:
         - **Observed:** `who 2026-11-16` → exit {probes['last'][0]}, `{probes['last'][1]}`; `who 2026-11-12` → `Anna` as expected
         - **Reproduce:** write the roster above to roster.json; `python -m roster who 2026-11-16 --file roster.json`
         """)
-    run.write("verifier", f"{W}/{INC}/50-verify.md", dedent(f"""
+    run.answer("verifier", dedent(f"""
     <!-- concordia: kind=verify schema=1 -->
     # {INC} · Verification
 
@@ -831,11 +832,12 @@ def inc_verifier(run: DryRun, attempt: int) -> None:
     (roster.parent / "suite.txt").write_text(suite.stdout + suite.stderr)
 
 
-def _review(run: DryRun, parts: dict) -> None:
+def _review(run: DryRun, parts: dict, role: str) -> None:
     code = parts.get("code-reviewer", "pending")
     sec = parts.get("security-architect", "pending")
     design = parts.get("design-reviewer", "pending")
-    run.write("code-reviewer", f"{W}/{INC}/60-review.md", dedent(f"""
+    out = (lambda text: run.answer(role, text)) if role in JUDGING else (lambda text: run.write(role, f"{W}/{INC}/60-review.md", text))
+    out(dedent(f"""
     <!-- concordia: kind=review schema=1 -->
     # {INC} · Review
 
@@ -901,7 +903,7 @@ def inc_review_role(role: str):
     def stub(run: DryRun, attempt: int) -> None:
         run.review_parts = getattr(run, "review_parts", {})
         run.review_parts[role] = texts[role]
-        _review(run, run.review_parts)
+        _review(run, run.review_parts, role)
     return stub
 
 
@@ -1502,14 +1504,14 @@ def disc_verifier_design(run: DryRun, attempt: int) -> None:
     results = {n: ce.cap_result(run.repo, n) for n in ("test", "lint", "audit", "build", "smoke")}
     arch = (run.root / B / "architecture.md").read_text(encoding="utf-8")
     missing = [ce.col(r, "evidence") for r in ce.rows(ce.table_under(arch, "Module map")) if ce.col(r, "evidence") and not (run.root / ce.col(r, "evidence")).exists()]
-    run.write("verifier", f"{W}/{DISC}/evidence/capabilities-executed.md", "# Detected capabilities, executed once\n\n" +
+    run.answer("verifier", "# Detected capabilities, executed once\n\n" +
               "\n".join(f"- {n}: {'exit 0' if r.get('ok') else 'FAILED ' + str(r.get('rc', r.get('reason')))}" for n, r in results.items()) +
               f"\n\nModule-map evidence paths missing: {missing or 'none'}\n")
     run.must(not missing, f"architect's module map cites files that do not exist: {missing}")
 
 
 def disc_design_reviewer_stage(run: DryRun, attempt: int) -> None:
-    run.write("design-reviewer", f"{W}/{DISC}/evidence/design-review-{attempt}.md", dedent("""
+    run.answer("design-reviewer", dedent("""
     # Design review of the inferred baseline
 
     Low-confidence claims ranked by the cost of being wrong:
@@ -1712,7 +1714,7 @@ def disc_verifier(run: DryRun, attempt: int) -> None:
     ac3 = "pass" if not missing else "fail"
     ac2 = "pass" if same and (run.root / "tests/test_tax.py").exists() else "fail"
     fails = [a for a, v in (("AC-1", ac1), ("AC-2", ac2), ("AC-3", ac3)) if v == "fail"]
-    run.write("verifier", f"{W}/{DISC}/50-verify.md", dedent(f"""
+    run.answer("verifier", dedent(f"""
     <!-- concordia: kind=verify schema=1 -->
     # {DISC} · Verification
 
@@ -1723,7 +1725,7 @@ def disc_verifier(run: DryRun, attempt: int) -> None:
     | --- | --- | --- | --- | --- | --- |
     | AC-1 | {ac1} | `concordia doctor` | capabilities: {caps['result']} ({caps['detail'][:80]}); audit no-op check: {audit['result']} | local | `../../readiness.md` |
     | AC-2 | {ac2} | `concordia cap run test` twice | run 1: exit {runs[0].returncode}, `{runs[0].stderr.splitlines()[-1] if runs[0].stderr else ''}`; run 2: exit {runs[1].returncode}, `{runs[1].stderr.splitlines()[-1] if runs[1].stderr else ''}`; tests/test_tax.py present | local | `evidence/suite-run-1.txt`, `evidence/suite-run-2.txt` |
-    | AC-3 | {ac3} | read every Module map row of architecture.md; stat its Evidence path | missing paths: {missing or 'none'} | local | `evidence/capabilities-executed.md` |
+    | AC-3 | {ac3} | read every Module map row of architecture.md; stat its Evidence path | missing paths: {missing or 'none'} | local | `evidence/design-verifier.md` |
 
     ## Failures in detail
 
@@ -1747,7 +1749,7 @@ def disc_verifier(run: DryRun, attempt: int) -> None:
 
 
 def disc_code_reviewer(run: DryRun, attempt: int) -> None:
-    run.write("code-reviewer", f"{W}/{DISC}/60-review.md", dedent(f"""
+    run.answer("code-reviewer", dedent(f"""
     <!-- concordia: kind=review schema=1 -->
     # {DISC} · Review
 
@@ -1783,7 +1785,7 @@ def disc_code_reviewer(run: DryRun, attempt: int) -> None:
     VERDICT: approve · blocker 0 · major 0 · minor 0
 
     ## Design review
-    Not required at this stage: the design-reviewer reviewed the inferred baseline before the baseline gate (evidence/design-review-1.md).
+    Not required at this stage: the design-reviewer reviewed the inferred baseline before the baseline gate (evidence/design-design-reviewer.md).
     ### Strongest objection
     ### Further objections
     ### What would change my mind
