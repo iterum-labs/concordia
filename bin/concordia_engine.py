@@ -35,7 +35,7 @@ except ImportError:  # pragma: no cover
     sys.stderr.write("concordia: PyYAML is required (pip install pyyaml)\n")
     sys.exit(1)
 
-ENGINE_VERSION = "0.1.2"
+ENGINE_VERSION = "0.1.3"
 STAGES = ["frame", "design", "plan", "build", "verify", "review", "release", "learn"]
 KINDS = ["feature", "bugfix", "refactor", "spike", "hotfix", "chore", "inception", "discovery"]
 PREFIX = {"feature": "FEAT", "bugfix": "BUG", "refactor": "REF", "spike": "SPK", "hotfix": "HOT",
@@ -48,10 +48,12 @@ AGENT_EVENTS = {"stage.entered", "stage.exited", "gate.requested", "loop.started
                 "action.requested", "baseline.proposed", "stage.cost", "note", "engine.upgraded", "item.created",
                 "item.completed", "checkpoint"}
 DEFAULT_PROTECTED = [".claude/**", "docs/concordia/**/ledger.jsonl", "docs/concordia/**/state.json",
-                     "docs/concordia/engine.lock", ".github/workflows/**", ".env", ".env.*", "**/secrets/**"]
+                     "docs/concordia/engine.lock", "docs/concordia/project.yaml", ".github/workflows/**", ".env", ".env.*",
+                     "**/secrets/**"]
+PROTECTION_MODES = ("required", "solo")
 REQUIRED_DENY = ["Bash(git push --force*)", "Bash(git push -f *)", "Bash(git commit --no-verify*)",
                  "Edit(.claude/**)", "Write(.claude/**)", "Edit(**/ledger.jsonl)", "Write(**/ledger.jsonl)",
-                 "Read(./.env*)"]
+                 "Edit(docs/concordia/project.yaml)", "Write(docs/concordia/project.yaml)", "Read(./.env*)"]
 REQUIRED_ASK = ["Bash(git push *)", "Bash(gh pr merge *)", "Bash(gh release *)"]
 
 
@@ -373,6 +375,28 @@ class Repo:
     @property
     def lock(self) -> dict:
         return read_json(self.docs / "engine.lock", {}) or {}
+
+    def settings(self) -> tuple[dict, str | None]:
+        """docs/concordia/project.yaml and the reason it is invalid, if it is. Owner-written; absent means defaults."""
+        p = self.docs / "project.yaml"
+        if not p.exists():
+            return {}, None
+        try:
+            data = load_yaml(p) or {}
+        except yaml.YAMLError as e:
+            return {}, f"not valid YAML: {str(e).splitlines()[0]}"
+        if not isinstance(data, dict):
+            return {}, "not a mapping"
+        mode = (data.get("github") or {}).get("protection", "required")
+        if mode not in PROTECTION_MODES:
+            return data, f"github.protection is {mode!r}; it must be required or solo"
+        return data, None
+
+    @property
+    def solo(self) -> bool:
+        """GitHub protection is not enforced, by the owner's choice. An invalid file fails closed (required)."""
+        data, err = self.settings()
+        return not err and (data.get("github") or {}).get("protection") == "solo"
 
     @property
     def current(self) -> str | None:
@@ -1301,26 +1325,22 @@ def doctor(repo: Repo, quick: bool = False) -> dict:
     add("audit is not a no-op", bool(audit_cmd) and "not configured" not in audit_cmd and audit_cmd.strip() not in ("true", "exit 0", ":"), audit_cmd[:60])
     co = (repo.root / ".github" / "CODEOWNERS")
     co_text = co.read_text(encoding="utf-8") if co.exists() else ""
-    need = [".claude/", "docs/concordia/baseline/", ".github/workflows/"]
+    need = [".claude/", "docs/concordia/baseline/", "docs/concordia/project.yaml", ".github/workflows/"]
     add("Protected paths covered by CODEOWNERS", all(n in co_text for n in need), "missing: " + ", ".join(n for n in need if n not in co_text) if co_text else "no CODEOWNERS")
     unfilled = [f for f in OWNER_FILES if "{{owner}}" in ((repo.root / f).read_text(encoding="utf-8") if (repo.root / f).exists() else "")]
     add("Gate approver named", not unfilled, f"replace {{{{owner}}}} with a GitHub login in {', '.join(unfilled)}" if unfilled else "")
-    if quick or not shutil.which("gh"):
-        add("Branch protection: required check + review", None, "gh not available or --quick; verify in GitHub settings")
-    elif not git(repo.root, "remote", "get-url", "origin"):
-        add("Branch protection: required check + review", None, "no origin remote yet; nothing to protect until the first push")
-    else:
-        branch = git(repo.root, "symbolic-ref", "--short", "refs/remotes/origin/HEAD").split("/")[-1] or "main"
-        cp = sh(["gh", "api", f"repos/{{owner}}/{{repo}}/branches/{branch}/protection"], cwd=repo.root)
-        if cp.returncode == 0:
-            try:
-                prot = json.loads(cp.stdout)
-                ok = bool(prot.get("required_status_checks")) and (prot.get("required_pull_request_reviews") or {}).get("required_approving_review_count", 0) >= 1
-                add("Branch protection: required check + review", ok, "checks and ≥1 review" if ok else "missing required checks or reviews")
-            except json.JSONDecodeError:
-                add("Branch protection: required check + review", None, "unparseable response")
-        else:
-            add("Branch protection: required check + review", False, (cp.stderr.strip() or "not configured")[:120])
+    settings, settings_err = repo.settings()
+    mode = "required" if settings_err else (settings.get("github") or {}).get("protection", "required")
+    add("Project settings (docs/concordia/project.yaml)", not settings_err,
+        settings_err or (f"github.protection: {mode}" if settings else "absent; defaults apply (github.protection: required)"))
+    ok, detail = branch_protection(repo, quick)
+    if ok is False and mode == "solo":
+        ok, detail = None, f"not enforced: solo mode in docs/concordia/project.yaml (GitHub: {detail})"
+    elif ok is None and mode == "solo":
+        detail = f"solo mode; {detail}"
+    elif ok is False:
+        detail += " · working alone, or no branch protection on this plan? set github.protection: solo in docs/concordia/project.yaml"
+    add("Branch protection: required check + review", ok, detail)
     staging = (caps.get("environments") or {}).get("staging") or {}
     if staging.get("url") and not quick:
         try:
@@ -1386,7 +1406,26 @@ def owner_login(repo: Repo) -> str | None:
     return m.group(1) if m else None
 
 
-def cmd_init(repo: Repo, force_settings: bool = False) -> list[str]:
+def branch_protection(repo: Repo, quick: bool = False) -> tuple[bool | None, str]:
+    """Whether the default branch requires a passing check and one approving review: True, False, or None when it
+    cannot be checked here. Asks GitHub through gh."""
+    if quick or not shutil.which("gh"):
+        return None, "gh not available or --quick; verify in GitHub settings"
+    if not git(repo.root, "remote", "get-url", "origin"):
+        return None, "no origin remote yet; nothing to protect until the first push"
+    branch = git(repo.root, "symbolic-ref", "--short", "refs/remotes/origin/HEAD").split("/")[-1] or "main"
+    cp = sh(["gh", "api", f"repos/{{owner}}/{{repo}}/branches/{branch}/protection"], cwd=repo.root)
+    if cp.returncode != 0:
+        return False, (cp.stderr.strip() or "not configured")[:120]
+    try:
+        prot = json.loads(cp.stdout)
+    except json.JSONDecodeError:
+        return None, "unparseable response"
+    ok = bool(prot.get("required_status_checks")) and (prot.get("required_pull_request_reviews") or {}).get("required_approving_review_count", 0) >= 1
+    return ok, "checks and ≥1 review" if ok else "missing required checks or reviews"
+
+
+def cmd_init(repo: Repo, force_settings: bool = False, solo: bool = False) -> list[str]:
     src = repo.engine.root / "repo-template"
     owner = owner_login(repo)
     written, skipped, merged = [], [], []
@@ -1433,6 +1472,8 @@ def cmd_init(repo: Repo, force_settings: bool = False) -> list[str]:
         dst.parent.mkdir(parents=True, exist_ok=True)
         if rel.as_posix() in OWNER_FILES and owner:
             dst.write_text(p.read_text(encoding="utf-8").replace("{{owner}}", owner), encoding="utf-8")
+        elif rel.as_posix() == "docs/concordia/project.yaml" and solo:
+            dst.write_text(p.read_text(encoding="utf-8").replace("  protection: required\n", "  protection: solo\n"), encoding="utf-8")
         else:
             shutil.copy2(p, dst)
         written.append(rel.as_posix())
@@ -2246,6 +2287,8 @@ def evidence(repo: Repo, item: str, gate: str, run: bool = True) -> dict:
     fn = {"frame": _ev_frame, "design": design, "plan": _ev_plan, "merge": lambda r, i: _ev_merge(r, i, run),
           "deploy": _ev_deploy, "baseline": _ev_baseline, "decision": _ev_decision, "budget": _ev_budget}[gate]
     rows_, extra = fn(repo, item)
+    if repo.solo:
+        rows_ = list(rows_) + [("GitHub protection", "not enforced: solo mode in docs/concordia/project.yaml")]
     rows_ = [{"check": k, "value": v} for k, v in rows_]
     extra = [{"title": t, "markdown": m} for t, m in extra]
     h = sha256_text(json.dumps({"gate": gate, "rows": rows_, "tables": extra}, sort_keys=True))
@@ -2414,6 +2457,8 @@ def guard_bash(repo: Repo, hook: dict) -> dict | None:
         return deny("gate decisions and executed actions are recorded only by the owner (/concordia:gate) or CI")
     if "state.json" in low and re.search(r"(>|>>|\btee\b|sed\s+-i|\brm\b)", low):
         return deny("state.json is derived; run `concordia ledger derive`")
+    if "project.yaml" in low and re.search(r"(>|>>|\btee\b|sed\s+-i|\brm\b|\bmv\b|\btruncate\b|\bcp\b)", low):
+        return deny("docs/concordia/project.yaml holds the owner's settings; only the owner changes it")
     if re.search(r"concordia\s+complete\b", low) and hook.get("agent_type") and role_of(hook.get("agent_type")) != "lead":
         return deny("only the lead finishes an item (`concordia complete`)")
     # episodic memory: the engine writes it at stage boundaries; agents reach it only through the MCP tools their role
@@ -2638,6 +2683,7 @@ def main(argv: list[str] | None = None) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     s = sub.add_parser("init"); s.add_argument("--force-settings", action="store_true")
+    s.add_argument("--solo", action="store_true", help="write github.protection: solo into docs/concordia/project.yaml")
     s = sub.add_parser("doctor"); s.add_argument("--quick", action="store_true")
     s = sub.add_parser("start"); s.add_argument("kind"); s.add_argument("item"); s.add_argument("--ask", required=True)
     s.add_argument("--size", default="auto"); s.add_argument("--parent")
@@ -2674,7 +2720,7 @@ def main(argv: list[str] | None = None) -> int:
             print(ENGINE_VERSION); return 0
         repo = Repo(Path(a.root).resolve() if a.root else None)
         if a.cmd == "init":
-            for line in cmd_init(repo, a.force_settings):
+            for line in cmd_init(repo, a.force_settings, a.solo):
                 print(line)
             return 0
         if a.cmd == "doctor":

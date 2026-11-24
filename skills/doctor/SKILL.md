@@ -20,7 +20,8 @@ Run `concordia doctor $ARGUMENTS` and read `docs/concordia/baseline/readiness.md
 - *Settings fragment drifted* → show the exact diff of `deny`/`ask` rules; the owner decides whether to restore it (`/concordia:init --force-settings`) or keep their change and accept that `doctor` stays red.
 - *Capability failing* → the command, its exit code and the last lines of output; "make it real in the build stage of inception/discovery, or edit `capabilities.yaml` if the command is wrong".
 - *Baseline missing or ungated* → "run the entry kind; the baseline gate turns this green".
-- *Branch protection* → the exact settings expected (required check name, one review, no self-approval) and that only a repo admin can set them.
+- *Branch protection* → the exact settings expected (required check name, one review, no self-approval) and that only a repo admin can set them. If the owner works alone (they cannot approve their own pull requests) or the plan offers no protection for this private repository, the alternative is solo mode: the owner sets `github.protection: solo` in `docs/concordia/project.yaml` by hand. Explain what it gives up (GitHub no longer backs merges; every packet will say so). Never edit the file yourself.
+- *Project settings* → the exact value that is wrong and the two it may take (`required`, `solo`).
 - *Staging health* → the URL tried and the response.
 
 ## Never

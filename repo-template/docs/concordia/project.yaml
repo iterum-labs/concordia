@@ -1,0 +1,14 @@
+# concordia: kind=project-settings schema=1
+#
+# Owner settings for this repository. Agents cannot write this file (path-guard and git-guard); change it by hand
+# and commit it. doctor validates it and shows the values in readiness.md.
+
+github:
+  # protection: what doctor requires of GitHub's branch protection on the default branch.
+  #   required  A passing check and one approving review before every merge. Without them doctor is red, which
+  #             blocks build stages and the gates that require a green harness. This is the default.
+  #   solo      For one person working alone, who cannot approve their own pull requests, or a plan that offers
+  #             no branch protection for private repositories. doctor reports the protection as not enforced
+  #             (yellow, not red) and every gate packet says so. Agents still cannot record gate decisions, and in
+  #             a terminal session every push and merge is a prompt the owner confirms.
+  protection: required

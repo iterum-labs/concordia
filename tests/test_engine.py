@@ -1099,6 +1099,67 @@ class TestOwner(RepoCase):
             os.environ["CONCORDIA_OWNER"] = "octo-owner"
 
 
+class TestSoloMode(RepoCase):
+    """github.protection in docs/concordia/project.yaml. `required` (the default) keeps GitHub's branch protection a
+    hard doctor check; `solo` reports it as not enforced, loudly, for one person working alone or a plan without it."""
+    PLAN_ERROR = "Upgrade to GitHub Pro or make this repository public to enable this feature."
+
+    def protection(self, ok, detail):
+        from unittest import mock
+        return mock.patch.object(ce, "branch_protection", return_value=(ok, detail))
+
+    def check(self, name="Branch protection"):
+        return next(c for c in ce.doctor(self.repo, quick=True)["checks"] if c["check"].startswith(name))
+
+    def mode(self, value):
+        (self.repo.docs / "project.yaml").write_text(f"github:\n  protection: {value}\n")
+
+    def test_init_writes_required_and_solo_on_request(self):
+        self.assertEqual(ce.load_yaml(self.repo.docs / "project.yaml")["github"]["protection"], "required")
+        other = self.tmp / "other"
+        other.mkdir()
+        run(["git", "init", "-q", "-b", "main"], other)
+        ce.cmd_init(ce.Repo(other, self.engine), solo=True)
+        self.assertEqual(ce.load_yaml(other / "docs/concordia/project.yaml")["github"]["protection"], "solo")
+        self.assertIn("/docs/concordia/project.yaml", (other / ".github/CODEOWNERS").read_text())
+
+    def test_missing_protection_is_red_by_default_and_a_loud_yellow_in_solo_mode(self):
+        with self.protection(False, self.PLAN_ERROR):
+            self.assertEqual(self.check()["result"], "red")
+            self.assertIn("github.protection: solo", self.check()["detail"])     # the red line names the way out
+            self.mode("solo")
+            c = self.check()
+            self.assertEqual(c["result"], "yellow")
+            self.assertIn("not enforced", c["detail"]); self.assertIn(self.PLAN_ERROR, c["detail"])
+            self.assertNotIn("Branch protection", [x["check"] for x in ce.doctor(self.repo, quick=True)["checks"]
+                                                   if x["result"] == "red"])
+        with self.protection(True, "checks and ≥1 review"):
+            self.assertEqual(self.check()["result"], "green")                  # protection that exists still counts
+
+    def test_an_unknown_mode_fails_closed(self):
+        self.mode("Solo")
+        with self.protection(False, self.PLAN_ERROR):
+            self.assertEqual(self.check()["result"], "red")
+            s = self.check("Project settings")
+            self.assertEqual(s["result"], "red"); self.assertIn("required or solo", s["detail"])
+
+    def test_every_packet_says_protection_is_not_enforced_in_solo_mode(self):
+        item = self.start_feature()
+        rows = lambda: {r["check"]: r["value"] for r in ce.evidence(self.repo, item, "frame")["rows"]}  # noqa: E731
+        self.assertNotIn("GitHub protection", rows())
+        self.mode("solo")
+        self.assertIn("not enforced", rows()["GitHub protection"])
+
+    def test_agents_cannot_change_the_setting(self):
+        hook = {"tool_name": "Write", "tool_input": {"file_path": str(self.repo.docs / "project.yaml")}}
+        self.assertIn("protected path", ce.guard_path(self.repo, hook)["hookSpecificOutput"]["permissionDecisionReason"])
+        for cmd in ("sed -i 's/required/solo/' docs/concordia/project.yaml", "echo x > docs/concordia/project.yaml"):
+            self.assertIsNotNone(ce.guard_bash(self.repo, {"tool_name": "Bash", "tool_input": {"command": cmd}}), cmd)
+        self.assertIsNone(ce.guard_bash(self.repo, {"tool_name": "Bash", "tool_input": {"command": "cat docs/concordia/project.yaml"}}))
+        deny = json.loads((self.root / ".claude/settings.json").read_text())["permissions"]["deny"]
+        self.assertIn("Write(docs/concordia/project.yaml)", deny)                # L3: holds with the plugin disabled
+
+
 class TestReport(RepoCase):
     def test_report_numbers_each_attempt_and_status_shows_the_size_and_completion(self):
         self.start_feature()

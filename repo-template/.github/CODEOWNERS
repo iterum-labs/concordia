@@ -2,4 +2,5 @@
 # /concordia:init fills in your GitHub login; add more owners as needed.
 /.claude/                    @{{owner}}
 /docs/concordia/baseline/    @{{owner}}
+/docs/concordia/project.yaml @{{owner}}
 /.github/workflows/          @{{owner}}
