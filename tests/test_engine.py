@@ -1559,6 +1559,19 @@ class TestEngineHygiene(unittest.TestCase):
             if f.stem in ce.JUDGING_ROLES:
                 self.assertFalse({"Write", "Edit", "NotebookEdit"} & set(tools), f.stem)
 
+    def test_every_skill_shell_line_is_pre_approved(self):
+        """Claude Code runs a skill's !`...` line only when the skill's allowed-tools allows the command; otherwise it
+        aborts, or in auto mode hands the line to the model. In the first live run /concordia:gate recorded nothing."""
+        import fnmatch
+        for f in (ENGINE / "skills").glob("*/SKILL.md"):
+            _, head, body = f.read_text().split("---", 2)
+            cmds = re.findall(r"(?m)(?:^|\s)!`([^`]+)`", body)
+            allowed = next((l for l in head.splitlines() if l.startswith("allowed-tools:")), "")
+            rules = re.findall(r"Bash\((.*?)\)(?=,|\s|$)", allowed)
+            for cmd in cmds:
+                self.assertTrue(any(fnmatch.fnmatchcase(cmd, r) for r in rules), (f.parent.name, cmd, rules))
+        self.assertTrue((ENGINE / "skills" / "gate" / "SKILL.md").read_text().count("!`"))
+
     def test_no_os_junk_files_in_the_engine(self):
         junk = {".DS_Store", "Thumbs.db", "desktop.ini"}
         found = [str(p.relative_to(ENGINE)) for p in ENGINE.rglob("*") if p.name in junk and ".git" not in p.parts]
