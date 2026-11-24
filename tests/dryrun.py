@@ -14,12 +14,13 @@ with each other end to end, which no unit test does.
     python3 tests/dryrun.py discovery -v               # print every step
 
 Deliberately not simulated: worktrees (builders write in the item branch), the GitHub surface (the script plays
-CI for push, pr, merge and tag and appends action.executed under CONCORDIA_CI=1), and on_complete actions
-(`concordia complete` is not written yet; the script performs the inception charter promotion itself and says so).
+CI for push, pr, merge and tag and appends action.executed under CONCORDIA_CI=1). The run ends with the real
+`concordia complete`, so the profile's on_complete actions (charter promotion, remediation chores) are the engine's.
 """
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shutil
 import subprocess
@@ -91,6 +92,7 @@ class DryRun:
         os.environ["CLAUDE_PROJECT_DIR"] = str(self.root)
         os.environ.pop("CONCORDIA_CI", None)
         os.environ["CONCORDIA_MEMORY_SERVER"] = "1" if self.memory else "0"   # never the developer's own server
+        os.environ["CONCORDIA_OWNER"] = "octo-owner"                         # never the developer's own login
         if self.memory:
             os.environ["CONCORDIA_MEMORY_CMD"] = self.memory
         else:
@@ -321,18 +323,11 @@ class DryRun:
         return self.finish()
 
     def finish(self) -> dict:
-        """What `concordia complete` will do once written: on_complete actions, item.completed. The dry run performs the
-        charter promotion itself and records that it did."""
-        for act in self.profile.get("on_complete", []):
-            if act.get("action") == "promote_frame_to_charter":
-                frame = self.repo.artifact(self.item, "10-frame.md")
-                charter = self.stubs["charter_from_frame"](self, frame) if "charter_from_frame" in self.stubs else None
-                if charter:
-                    (self.repo.baseline / "charter.md").write_text(charter, encoding="utf-8")
-                    self.findings.append("on_complete.promote_frame_to_charter performed by the dry run; `concordia complete` is not written yet")
-            else:
-                self.findings.append(f"on_complete.{act.get('action')} not executed; `concordia complete` is not written yet")
-        ce.ledger_append(self.repo, self.item, "item.completed", {"dry_run": True})
+        """`concordia complete`: the profile's on_complete actions, then item.completed."""
+        res = ce.complete(self.repo, self.item)
+        for a in res["actions"]:
+            self.say(f"on_complete.{a['action']}: " + json.dumps({k: v for k, v in a.items() if k != "action"}, sort_keys=True))
+        self.completion = res
         self.commit(f"{self.kind}({self.item}): complete")
         self.repo = ce.Repo(self.root, self.engine)
         rd = ce.doctor(self.repo)
@@ -342,7 +337,8 @@ class DryRun:
         self.say(f"doctor at completion: {rd['verdict']} · allowed {rd['allowed_kinds']} · ledger verify {'ok' if ok else problems}")
         return {"verdict": rd["verdict"], "allowed": rd["allowed_kinds"], "red": [c["check"] for c in rd["checks"] if c["result"] == "red"],
                 "ledger_ok": ok, "actions": self.actions, "findings": self.findings, "root": self.root,
-                "cost": ce.cost_summary(self.repo, self.item), "state": self.state, "log": self.log}
+                "cost": ce.cost_summary(self.repo, self.item), "state": self.state, "log": self.log,
+                "completion": self.completion}
 
 
 def main(argv: list[str] | None = None) -> int:
