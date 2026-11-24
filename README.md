@@ -31,7 +31,8 @@ Then, in a project in the below order:
 
 ## 🧪 Run the tests
 
-    python3 -m unittest discover -s tests -v          # 42 tests, about 25 s (the two dry runs are ~10 s each)
+    python3 -m unittest discover -s tests -v          # 51 tests, about 25 s (the three dry runs are ~8 s each)
+    CONCORDIA_TEST_AGENT_MEMORY=agent-memory python3 -m unittest discover -s tests   # also against a real memory server
     python3 tests/dryrun.py inception -v              # one dry run, step by step
     python3 tests/dryrun.py discovery --keep /tmp/d   # leave the finished repository behind to inspect
 
@@ -102,6 +103,7 @@ Engine:
 | task-guard | TaskCompleted | the task's declared test (`test-one` with `$TEST`, else `test-changed`) passes |
 | cost-meter | SubagentStop (all), Stop | sums usage from the subagent transcript (whole) or the lead transcript (incrementally, by line offset) into `stage.cost`; records `tokens: unknown` with a reason when it cannot parse |
 | rubric | SubagentStop analyst, planner | prompt-type semantic check of frames and plans; advisory |
+| memory adapter | every `stage.entered` / `stage.exited` (inside `ledger append`) | optional, on when `doctor` finds the `agent-memory` server (0.3.0+) and never in CI: checkpoints `<ID>:<stage>:enter` and `:exit`; failing criteria and open blocker/major findings stored as item feedback, resolved when they pass or close; a stage re-run after a gate rejection or a budget cut rolls memory back to its entry. Calls `agent-memory apply`; never writes a ledger event, never fails the append |
 
 ## Things to verify on your Claude Code version before relying on them
 
@@ -111,6 +113,7 @@ These are the assumptions the implementation makes about the host; each is a fiv
 3. `claude -p … --plugin-dir <dir>` loads the engine headlessly in `concordia-resume.yml`; the JSON result carries `usage`, `duration_ms`, `total_cost_usd`.
 4. Plugin agents ignore frontmatter `hooks`/`permissionMode`/`mcpServers` (the design relies on plugin hooks instead; nothing to change if this holds).
 5. Transcript JSONL lines carry `message.usage` and `message.model` (cost-meter degrades to `tokens: unknown` if not).
+6. With the memory server installed: an agent's `tools` list may name `mcp__memory__*` tools (lead, retro-analyst) and the agent still loads when the server is absent; the `env` block of the project's `.claude/settings.json` reaches the user-scope `agent-memory hook` processes, so `AGENT_MEMORY_BRIEFING_SKIP` keeps the judging roles cold.
 
 ## Decisions taken in the implementation
 
@@ -124,4 +127,4 @@ These are the assumptions the implementation makes about the host; each is a fiv
 
 ## Not implemented in this version
 
-`upgrade` migrates nothing but the lock (it refuses under pending gates and records the version change); `on_complete` actions are validated but not executed (`concordia complete` is not written); the memory adapter and OpenTelemetry comparison are specified in the design and reserved for the next version. `CODEOWNERS` and the `approvers` file name the owner's GitHub login (`iterum-labs`); the GitHub workflows still reference `OWNER/concordia-engine` and `vars.CONCORDIA_ENGINE_REPO`, to be set before the GitHub surface is used.
+`upgrade` migrates nothing but the lock (it refuses under pending gates and records the version change); `on_complete` actions are validated but not executed (`concordia complete` is not written); the OpenTelemetry comparison is specified in the design and reserved for the next version; the memory adapter does not reach CI (headless runs have no memory). `CODEOWNERS` and the `approvers` file name the owner's GitHub login (`iterum-labs`); the GitHub workflows still reference `OWNER/concordia-engine` and `vars.CONCORDIA_ENGINE_REPO`, to be set before the GitHub surface is used.

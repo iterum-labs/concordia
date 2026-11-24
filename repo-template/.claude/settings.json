@@ -14,7 +14,8 @@
       "Edit(docs/concordia/engine.lock)",
       "Write(docs/concordia/engine.lock)",
       "Read(./.env*)",
-      "Read(**/secrets/**)"
+      "Read(**/secrets/**)",
+      "mcp__memory__rollback"
     ],
     "ask": [
       "Bash(git push *)",
@@ -39,7 +40,9 @@
       "Bash(git add *)",
       "Bash(git commit *)",
       "Bash(git checkout -b *)",
-      "Bash(git worktree *)"
+      "Bash(git worktree *)",
+      "mcp__memory__recall",
+      "mcp__memory__search"
     ]
   }
 }

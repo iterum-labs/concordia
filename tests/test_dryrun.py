@@ -85,5 +85,44 @@ class TestDiscoveryOnBrownfield(DryRunCase):
         self.assertTrue(any("create_items_from_backlog" in f for f in res["findings"]))
 
 
+
+class TestMemoryAdapterInDryRun(unittest.TestCase):
+    """The build spec's criterion for the memory adapter, on the full inception run (one design rejection, one
+    verify→build loop): with the server present the engine records checkpoints, feedback and the rejection's rollback;
+    with it absent the ledger events are the same."""
+
+    def events(self, run):
+        keep = ("stage", "gate", "decision", "action", "key", "to")
+        return [(e["event"], tuple((k, e["data"].get(k)) for k in keep)) for e in ce.ledger_read(run.repo, run.item)]
+
+    def test_same_ledger_with_and_without_the_server(self):
+        import os
+        fake = Path(__file__).resolve().parent / "fake_agent_memory.py"
+        without = stubs.inception_run()
+        self.addCleanup(shutil.rmtree, without.tmp, ignore_errors=True)
+        without.run()
+        with_mem = stubs.inception_run(memory=f"{sys.executable} {fake}")
+        self.addCleanup(shutil.rmtree, with_mem.tmp, ignore_errors=True)
+        log = with_mem.tmp / "memory-ops.jsonl"
+        os.environ["FAKE_MEMORY_LOG"] = str(log)
+        try:
+            with_mem.run()
+        finally:
+            for k in ("FAKE_MEMORY_LOG", "CONCORDIA_MEMORY_CMD"):
+                os.environ.pop(k, None)
+            os.environ["CONCORDIA_MEMORY_SERVER"] = "0"
+        self.assertEqual(self.events(with_mem), self.events(without))
+        ops = [o for line in log.read_text().splitlines() for o in json.loads(line)["ops"]]
+        labels = [o["label"] for o in ops if o["op"] == "checkpoint"]
+        self.assertIn("INC-1:frame:enter", labels)
+        self.assertIn("INC-1:learn:exit", labels)
+        rollbacks = [o["to_checkpoint"] for o in ops if o["op"] == "rollback"]
+        self.assertEqual(rollbacks, ["INC-1:design:enter"])                    # the scripted design rejection, nothing else
+        fails = [o["key"] for o in ops if o["op"] == "remember" and o["kind"] == "feedback" and ":verify:" in o["key"]]
+        self.assertTrue(fails, "the scripted verify failure was not recorded as feedback")
+        resolved = {t for o in ops if o["op"] == "resolve" for t in o["tags"]}
+        self.assertTrue({k.rsplit(":", 1)[1].lower() for k in fails} <= resolved)   # …and the pass after the loop resolved it
+
+
 if __name__ == "__main__":
     unittest.main()
