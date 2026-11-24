@@ -6,6 +6,7 @@ Run:  python3 -m unittest discover -s tests -v
 from __future__ import annotations
 
 import json
+import re
 import os
 import shutil
 import subprocess
@@ -495,6 +496,31 @@ class TestGuards(RepoCase):
         self.assertIsNone(self.bash("git commit -m 'feat(FEAT-1): x'"))
         self.assertIsNone(self.bash("git push origin feature/FEAT-1"))
         self.assertIsNone(self.bash("concordia cap run test"))
+        # options anywhere in a push still name the default branch (first live run: `-u` slipped past the old pattern)
+        for cmd in ("git push -u origin main inception/INC-1 2>&1", "git push --set-upstream origin main",
+                    "git push origin HEAD:main", "git push origin +main", "git push origin x:refs/heads/main",
+                    "git push --all origin", "git push -o ci.skip origin main"):
+            self.assertIsNotNone(self.bash(cmd), cmd)
+        for cmd in ("git push -u origin inception/INC-1 2>&1", "git push origin HEAD:feature/FEAT-1", "git push -o main origin feature/x"):
+            self.assertIsNone(self.bash(cmd), cmd)
+        run(["git", "switch", "-q", "-c", "feature/FEAT-1"], self.root)
+        self.assertIsNone(self.bash("git push -u origin HEAD"))
+        run(["git", "switch", "-q", "main"], self.root)
+        for cmd in ("git push -u origin HEAD", "git push", "git push -u origin"):
+            self.assertIsNotNone(self.bash(cmd), cmd)
+
+    def test_protected_files_may_be_read_and_staged(self):
+        """Redirects that cannot write a file (`2>&1`, `>/dev/null`) and a commit trailer's `<email>` are not writes;
+        both were refused in the first live run."""
+        ledger = "docs/concordia/work/INC-1/ledger.jsonl"
+        for cmd in (f"cat {ledger}; gh pr list --state open 2>&1", f"wc -l {ledger} >/dev/null 2>&1",
+                    "git add docs/concordia/project.yaml .claude/settings.json && git commit -q -F - <<'EOF'\n"
+                    "chore(concordia): initialise engine\n\nCo-Authored-By: Someone <someone@example.com>\nEOF\ngit status --short"):
+            self.assertIsNone(self.bash(cmd), cmd)
+        for cmd in (f"echo x >> {ledger} 2>&1", f"f={ledger}; echo x >> $f", f"cat /tmp/x > {ledger}",
+                    "echo 'github: {protection: solo}' > docs/concordia/project.yaml 2>/dev/null",
+                    f"tee -a {ledger} < /tmp/x", "echo x >docs/concordia/work/INC-1/state.json"):
+            self.assertIsNotNone(self.bash(cmd), cmd)
         # ci_only and raw stack commands
         caps = self.repo.capabilities
         caps["commands"]["deploy-prod"] = {"cmd": "kubectl rollout prod", "ci_only": True}
@@ -1235,7 +1261,62 @@ class TestOutsideConcordia(unittest.TestCase):
                 shutil.rmtree(tmp, ignore_errors=True)
 
 
+class TestDoctorHost(RepoCase):
+    """Doctor lines added after the first live run."""
+
+    def fake_gh(self, scopes):
+        bindir = self.tmp / "bin"
+        bindir.mkdir(exist_ok=True)
+        gh = bindir / "gh"
+        gh.write_text(f"#!/bin/sh\necho \"  - Token scopes: {scopes}\"\n")
+        gh.chmod(0o755)
+        self.old_path = os.environ["PATH"]
+        os.environ["PATH"] = f"{bindir}{os.pathsep}{self.old_path}"
+        self.addCleanup(lambda: os.environ.__setitem__("PATH", self.old_path))
+
+    def line(self, name):
+        return next(c for c in ce.doctor(self.repo)["checks"] if c["check"] == name)
+
+    def commit_all(self, msg="init"):
+        run(["git", "add", "-A"], self.root); run(["git", "commit", "-qm", msg], self.root)
+
+    def test_doctor_does_not_count_its_own_outputs_as_changes(self):
+        self.commit_all()
+        ce.doctor(self.repo)
+        self.commit_all("record readiness")
+        ce.doctor(self.repo)                       # rewrites both readiness files
+        self.assertEqual(self.line("Worktree clean")["result"], "green")
+        (self.root / "notes.txt").write_text("x")
+        self.assertEqual(self.line("Worktree clean")["result"], "red")
+
+    def test_workflow_scope_for_https_pushes(self):
+        self.commit_all()
+        check = "Push credentials may update workflow files"
+        self.assertEqual(self.line(check)["result"], "green")                   # no remote yet
+        run(["git", "remote", "add", "origin", "git@github.com:octo-owner/demo.git"], self.root)
+        self.assertEqual(self.line(check)["result"], "green")                   # SSH
+        run(["git", "remote", "set-url", "origin", "https://github.com/octo-owner/demo.git"], self.root)
+        run(["git", "config", "credential.https://github.com.helper", "!gh auth git-credential"], self.root)
+        self.fake_gh("'gist', 'read:org', 'repo'")
+        line = self.line(check)
+        self.assertEqual(line["result"], "red")                                 # workflows not on GitHub yet
+        self.assertIn("gh auth refresh -h github.com -s workflow", line["detail"])
+        run(["git", "update-ref", "refs/remotes/origin/main", "HEAD"], self.root)
+        self.assertEqual(self.line(check)["result"], "yellow")                  # pushed; later upgrades need it
+        self.fake_gh("'gist', 'read:org', 'repo', 'workflow'")
+        self.assertEqual(self.line(check)["result"], "green")
+
+
 class TestEngineHygiene(unittest.TestCase):
+    def test_lead_names_every_role_by_its_plugin_scoped_name(self):
+        """Claude Code matches plugin agents in an `Agent(...)` allowlist only by their scoped name: with bare names
+        the first live run had no agent to spawn ("Available agents: none")."""
+        head = (ENGINE / "agents" / "lead.md").read_text().split("---")[1]
+        allow = re.search(r"Agent\(([^)]*)\)", head).group(1)
+        names = [n.strip() for n in allow.split(",")]
+        roles = sorted(p.stem for p in (ENGINE / "agents").glob("*.md") if p.stem != "lead")
+        self.assertEqual(sorted(names), [f"concordia:{r}" for r in roles])
+
     def test_no_os_junk_files_in_the_engine(self):
         junk = {".DS_Store", "Thumbs.db", "desktop.ini"}
         found = [str(p.relative_to(ENGINE)) for p in ENGINE.rglob("*") if p.name in junk and ".git" not in p.parts]

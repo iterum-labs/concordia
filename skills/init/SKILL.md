@@ -3,7 +3,7 @@ name: init
 description: Prepare a repository for Concordia. Writes the repo template (settings fragment, docs/concordia skeleton, fail-closed capabilities, workflows, CODEOWNERS, CLAUDE.md snippet), pins the engine version, commits, and runs doctor. Idempotent. owner-invoked only.
 argument-hint: "[--solo] [--remote <owner/repo>] [--no-commit]"
 disable-model-invocation: true
-allowed-tools: Bash(concordia init *), Bash(concordia doctor *), Bash(git status *), Bash(git add *), Bash(git commit *), Bash(gh repo view *), Read
+allowed-tools: Bash(concordia init *), Bash(concordia doctor *), Bash(git status *), Bash(git add *), Bash(git commit *), Bash(git ls-remote *), Bash(gh repo view *), Read
 ---
 # /concordia:init
 
@@ -27,7 +27,9 @@ You are preparing this repository for the engine. Arguments: `$ARGUMENTS`.
 1. Show the owner the list of files written, merged and skipped.
 2. Unless `--no-commit`: `git add` exactly those files and commit `chore(concordia): initialise engine <version>`. Never push.
 3. Run `concordia doctor` and show the result. On a new repo expect red with **allowed kinds: inception**; on an existing repo, **discovery**. Explain the first red line in one sentence and what resolves it (usually: run the entry kind).
-4. Say the next command: `/concordia:start inception INC-1 "<charter in one paragraph>"` or `/concordia:start discovery DISC-1 "<what you know and worry about>"`.
+4. Unless `--no-commit`: commit the two files doctor writes, `docs/concordia/readiness.json` and `docs/concordia/baseline/readiness.md`, as `chore(concordia): record readiness`. Gates read the committed record, and `start` wants a clean tree.
+5. If the remote has no default branch yet (`git ls-remote --heads origin` prints nothing), the item's draft PR has no base. Agents never push the default branch, so ask the owner to push it once: `! git push -u origin main`. If doctor's *Push credentials may update workflow files* line is red, its fix comes first, or GitHub refuses the push.
+6. Say the next command: `/concordia:start inception INC-1 "<charter in one paragraph>"` or `/concordia:start discovery DISC-1 "<what you know and worry about>"`.
 
 ## Idempotency
 Running again on an initialised repo changes nothing and says so, except: an engine upgrade is **not** done here (`/concordia:upgrade`), and a drifted settings fragment is reported, not rewritten, because the owner may have changed it deliberately.
