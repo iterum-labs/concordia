@@ -50,8 +50,9 @@ class DryRun:
     "approve", "approve-with-changes:<note>" or "reject:<note>"; unlisted gates are approved."""
 
     def __init__(self, fixture: str, kind: str, item: str, ask: str, stubs: dict, decisions: dict | None = None,
-                 keep: Path | None = None, verbose: bool = False, memory: str | None = None):
+                 keep: Path | None = None, verbose: bool = False, memory: str | None = None, handback: bool = False):
         self.fixture, self.kind, self.item, self.ask = fixture, kind, item, ask
+        self.handback = handback                 # judges deliver their report through SubagentHandback, as in auto mode
         self.memory = memory                     # an agent-memory command: the run then has the memory server
         self.stubs, self.decisions, self.verbose = stubs, decisions or {}, verbose
         self.tmp = Path(tempfile.mkdtemp(prefix=f"concordia-dryrun-{kind}-")) if keep is None else keep
@@ -149,8 +150,15 @@ class DryRun:
         self.say(f"spawn {role} · {stage['name']}" + (f" · {action}" if action else "") + f" · attempt {self.attempt[stage['name']]}")
         self.final = ""
         stub(self, self.attempt[stage["name"]])
-        hook = {"agent_type": f"concordia:{role}", "agent_id": f"dry-{role}-{self.attempt[stage['name']]}", "cwd": str(self.root),
-                "last_assistant_message": self.final}
+        hook = {"agent_type": f"concordia:{role}", "agent_id": f"dry-{self.item}-{role}-{stage['name']}-{self.attempt[stage['name']]}",
+                "cwd": str(self.root), "last_assistant_message": self.final}
+        if self.handback and role in ce.JUDGING_ROLES:
+            # the report goes through handback-guard; SubagentStop then sees no closing text and a transcript that lags
+            d = ce.guard_handback(self.repo, {**hook, "hook_event_name": "PreToolUse", "tool_name": "SubagentHandback",
+                                              "tool_input": {"message": self.final}})
+            self.must(d is None, f"handback-guard refused {role}'s report in {stage['name']}: "
+                                 f"{(d or {}).get('hookSpecificOutput', {}).get('permissionDecisionReason')}")
+            hook["last_assistant_message"] = ""
         problems = ce.stop_artifacts(self.repo, hook)
         self.must(not problems, f"artifact-guard rejected {role}'s output in {stage['name']}:\n  " + "\n  ".join(problems))
         problems = ce.stop_tests(self.repo, hook)
@@ -164,7 +172,8 @@ class DryRun:
             "wall_s": 60, "tool_calls": 12, "surface": "dryrun"})
 
     def answer(self, role: str, text: str) -> None:
-        """A judging role has no Write: its final message is its output, which artifact-guard writes on stop."""
+        """A judging role has no Write: its report is its output, which the engine writes when the role hands it back
+        (handback-guard) or stops (artifact-guard)."""
         self.must(role in ce.JUDGING_ROLES, f"{role} writes its own files")
         self.final = text
 

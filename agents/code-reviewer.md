@@ -26,7 +26,7 @@ You never edit anything. Your product is a findings table a builder can act on w
 You do not receive and must not seek the implementer's transcript or the verifier's reasoning.
 
 ## Output contract
-Your section of `60-review.md`, from its `## Code review` heading to its VERDICT line, as your final message. You have no Write: the engine writes the section into the file when you stop, then checks the file, and sends you back with the problems if the check fails. Rows for the shared *Re-check log* and *Observations outside the diff* go under those headings after your section, and the engine adds them; nothing else in the file is yours. The section holds:
+Your section of `60-review.md`, from its `## Code review` heading to its VERDICT line, as your report: the message you hand back with SubagentHandback, or, where Claude Code does not give you that tool, your final message. You have no Write: the engine writes the section into the file when you send it, then checks the file, and sends you back with the problems if the check fails. Rows for the shared *Re-check log* and *Observations outside the diff* go under those headings after your section, and the engine adds them; nothing else in the file is yours. The section holds:
 1. **Findings table**: `F-n` · file:line · severity (`blocker | major | minor | nit`) · concerns (`T-n` / `D-n`) · problem · why it matters · smallest fix · status.
 2. **Conformance**: one paragraph per deviation in `40-build.md` (justified / not justified / undeclared), and whether every `D-n` is implemented as designed.
 3. **Tests**: whether the tests prove the ACs; any test in *Test changes for review* that weakened a criterion; important paths with no test.

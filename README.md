@@ -129,7 +129,7 @@ gate decision, and in a terminal session every push and merge is a prompt you co
 
 Concordia is pre-release. Its 85 tests pass, including scripted end-to-end runs of inception and discovery in which
 the real engine drives stub agents. The first run with live agents, an inception on v0.1.3, stopped at its first
-stage; v0.1.4 to v0.1.7 fix what it found (see [Host behaviour found in the first live run](#host-behaviour-found-in-the-first-live-run)).
+stage; v0.1.4 to v0.1.8 fix what it found (see [Host behaviour found in the first live run](#host-behaviour-found-in-the-first-live-run)).
 Treat the steps below as a trial.
 
 ```bash
@@ -186,7 +186,8 @@ The slash commands, the hooks and the agents all work through this CLI.
 | `budget-guard` | Starting an agent | Spend so far plus the stage's expected cost stays within the item's budget, else the budget gate. Budgets count input, output and cache writes; cache reads are reported, not budgeted |
 | `git-guard` | Bash | No push to the default branch, no force, no `--no-verify`, no hard reset; the ledger is append-only; no agent records a gate decision; CI-only capabilities refused |
 | `path-guard` | Edit, Write, Read | Protected paths and secrets; the baseline is writable only by the entry kinds; each stage writes only its own outputs; the roles that shape and learn write only under `docs/concordia/`; no agent, the lead included, edits a judge's output; parallel builders stay inside their file sets |
-| `artifact-guard` | A subagent stops | A judging role's final message is written into its section of the review file, the verification file, or `evidence/`; then what the role produced passes `artifact check` |
+| `handback-guard` | A subagent hands back its report | A judging role's report is written into its section of the review file, the verification file, or `evidence/` before it is delivered; a report that cannot be placed goes back to the role |
+| `artifact-guard` | A subagent stops | A judging role's report, unless `handback-guard` wrote it, is written the same way; then what the role produced passes `artifact check` |
 | `test-guard` | A builder stops | Changed tests, then lint, pass in its working tree, or it is sent back with the failures |
 | `task-guard` | A task is completed | The task's declared test passes |
 | `cost-meter` | A subagent or the lead stops | Token usage from the transcript into the ledger, or `unknown` with the reason |
@@ -213,7 +214,7 @@ cannot be requested while one of its required facts (`verify_pass`, `review_clea
 
 ## Host behaviour found in the first live run
 
-These differed from what the engine assumed, and v0.1.4 to v0.1.7 adapt to them.
+These differed from what the engine assumed, and v0.1.4 to v0.1.8 adapt to them.
 
 - **Agent allowlists use scoped names.** A session agent started with `--agent` matches plugin agents in its
   `Agent(...)` allowlist only by their plugin-scoped names. With bare names (`Agent(analyst, …)`) the lead had no
@@ -233,6 +234,10 @@ These differed from what the engine assumed, and v0.1.4 to v0.1.7 adapt to them.
   skill's `allowed-tools` allows the command. Otherwise the line aborts (default mode) or is handed to the model to
   run (auto mode), and `git-guard` refuses it, as it refuses every agent that tries to record a decision. In the run,
   the owner's `/concordia:gate` therefore recorded nothing. Since v0.1.7 the gate skill pre-approves its one command.
+- **Subagents hand back their report through a tool.** In auto mode Claude Code gives every subagent
+  `SubagentHandback`, and the report is that call's `message`, not the agent's last text. The engine read text only,
+  so it saved the design reviewer's opening remark as its review. Since v0.1.8 `handback-guard` writes a judge's
+  report as it is handed back, and a report saved to `evidence/` must carry its VERDICT line.
 - **Internal forks stop like subagents.** Claude Code's away summary fires `SubagentStop` with no agent type and no
   transcript on disk. `cost-meter` recorded it as unmetered, and `budget-guard` then crashed on that record and
   refused every agent. Since v0.1.6 `cost-meter` skips such forks, and every reader treats `unknown` as unmetered.
@@ -246,8 +251,8 @@ commit trailer as writes, so `init` could not commit `project.yaml` and the lead
 It also showed that ten roles had an output file and no Write tool: seven had been writing only through `memory`,
 the verifier and the release-manager only through the shell, and the planner could not write at all. Since v0.1.5
 every role that does not judge lists Write and Edit (`path-guard` keeps the analyst, architect, security-architect,
-planner and retro-analyst inside `docs/concordia/`). The four judging roles still have neither: each ends with its
-verdict as its final message, and `artifact-guard` writes it. Resumed on v0.1.5, the run hit four more problems,
+planner and retro-analyst inside `docs/concordia/`). The four judging roles still have neither: each sends its
+verdict as its report, and the engine writes it. Resumed on v0.1.5, the run hit four more problems,
 all fixed in v0.1.6:
 
 - Nothing could clear an escalation. You now answer one like a gate, against the hash of `ESCALATION.md`:

@@ -35,7 +35,7 @@ except ImportError:  # pragma: no cover
     sys.stderr.write("concordia: PyYAML is required (pip install pyyaml)\n")
     sys.exit(1)
 
-ENGINE_VERSION = "0.1.7"
+ENGINE_VERSION = "0.1.8"
 STAGES = ["frame", "design", "plan", "build", "verify", "review", "release", "learn"]
 KINDS = ["feature", "bugfix", "refactor", "spike", "hotfix", "chore", "inception", "discovery"]
 PREFIX = {"feature": "FEAT", "bugfix": "BUG", "refactor": "REF", "spike": "SPK", "hotfix": "HOT",
@@ -2690,52 +2690,75 @@ def guard_path(repo: Repo, hook: dict) -> dict | None:
     return None
 
 
-# Judging roles hold no Edit or Write (invariant 6). Their final message is their output, and artifact-guard writes it
-# at SubagentStop, before it checks the stage's outputs: a reviewer's section of the review file, the verifier's whole
-# verification file, or, in a stage that has no place for the role, evidence/<stage>-<role>.md. A judge never writes
+# Judging roles hold no Edit or Write (invariant 6). Their report is their output, and the engine writes it: handback-guard
+# when the role hands the report back (SubagentHandback, auto mode), else artifact-guard at SubagentStop from its final
+# message, before it checks the stage's outputs. It goes to a reviewer's section of the review file, the verifier's
+# whole verification file, or, in a stage that has no place for the role, evidence/<stage>-<role>.md. A judge never writes
 # another judge's section; to the sections no judge owns (re-check log, observations) it can only add lines.
 JUDGE_SECTIONS = {"code-reviewer": "Code review", "security-reviewer": "Security review", "design-reviewer": "Design review"}
 _HEADING = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
 
 
+HANDBACK_TOOL = "SubagentHandback"
+
+
 def final_message(hook: dict) -> str:
-    """The subagent's last answer: `last_assistant_message` from the hook input, else the last assistant text in its
-    transcript (all text blocks of that message, in order)."""
+    """A subagent's report. In auto mode Claude Code (2.1.271 and later) has a subagent deliver it as the `message` of a
+    SubagentHandback call, and `last_assistant_message` then holds only the closing text after it, if any. So the report
+    is: the call's input, when the hook is on that call; else the last hand-back in the subagent's transcript that was
+    not refused; else `last_assistant_message`; else the transcript's last closing message (one that calls no tool)."""
+    if hook.get("tool_name") == HANDBACK_TOOL:
+        msg = (hook.get("tool_input") or {}).get("message")
+        return msg if isinstance(msg, str) else ""
+    kind, text = transcript_report(hook.get("agent_transcript_path"))
+    if kind == "handback":
+        return text
     msg = hook.get("last_assistant_message")
     if isinstance(msg, str) and msg.strip():
         return msg
-    path = hook.get("agent_transcript_path")
+    return text
+
+
+def transcript_report(path: str | None) -> tuple[str, str]:
+    """The last report in a subagent's transcript: ("handback", message) for a SubagentHandback call whose result is not
+    an error, ("text", text) for an assistant message that calls no tool, or ("", "") for none. Remarks made on the way,
+    in a message that goes on to call a tool, are never the report."""
     if not path or not Path(path).is_file():
-        return ""
-    msgs = []
-    for line in Path(path).read_text(encoding="utf-8", errors="ignore").splitlines():
+        return "", ""
+    order: list[str] = []
+    blocks: dict[str, list] = {}
+    refused: set[str] = set()
+    for n, line in enumerate(Path(path).read_text(encoding="utf-8", errors="ignore").splitlines()):
         try:
             e = json.loads(line)
         except ValueError:
             continue
         m = e.get("message") if isinstance(e, dict) else None
-        if isinstance(m, dict) and m.get("role") == "assistant":
-            msgs.append(m)
-
-    def texts(m: dict) -> list[str]:
-        c = m.get("content")
-        if isinstance(c, str):
-            return [c]
-        return [b.get("text", "") for b in c or [] if isinstance(b, dict) and b.get("type") == "text"]
-
-    found: list[str] = []
-    last_id = None
-    for m in reversed(msgs):
-        if not found:
-            if texts(m):
-                found, last_id = texts(m), m.get("id")
-                if last_id is None:
-                    break
-        elif m.get("id") == last_id:
-            found = texts(m) + found
-        else:
-            break
-    return "\n".join(found)
+        if not isinstance(m, dict):
+            continue
+        content = m.get("content")
+        content = [{"type": "text", "text": content}] if isinstance(content, str) else [
+            b for b in content or [] if isinstance(b, dict)]
+        if e.get("type") == "assistant" and m.get("role") == "assistant":
+            key = m.get("id") or f"_{n}"
+            if key not in blocks:
+                order.append(key)
+                blocks[key] = []
+            blocks[key] += content
+        elif m.get("role") == "user":
+            refused |= {b.get("tool_use_id") for b in content if b.get("type") == "tool_result" and b.get("is_error")}
+    last = ("", "")
+    for key in order:
+        calls = [b for b in blocks[key] if b.get("type") == "tool_use"]
+        handed = [b for b in calls if b.get("name") == HANDBACK_TOOL and b.get("id") not in refused]
+        msg = (handed[-1].get("input") or {}).get("message") if handed else None
+        if isinstance(msg, str) and msg.strip():
+            last = ("handback", msg)
+        elif not calls:
+            text = "\n".join(b.get("text", "") for b in blocks[key] if b.get("type") == "text")
+            if text.strip():
+                last = ("text", text)
+    return last
 
 
 def _outside_comments(lines: list[str]) -> list[bool]:
@@ -2773,10 +2796,11 @@ def _unfence(lines: list[str]) -> list[str]:
 
 
 def judge_output(repo: Repo, item: str, st: dict, stage: dict, roles: set[str], role: str, hook: dict) -> list[str]:
-    """Write a judging role's final message where its output belongs. Returns problems (the role answers again)."""
+    """Write a judging role's report where its output belongs. Returns problems (the role answers again)."""
     msg = final_message(hook)
     if not msg.strip():
-        return [f"the {role} has no Write: end with your output as your final message, and the engine saves it"]
+        return [f"the {role} has no Write: make your output your report (the message you hand back, or your final "
+                f"message), and the engine saves it"]
     outputs = stage_outputs(repo, item, stage)
     loop = st["attempt"].get(stage["name"], 1)
     heading = JUDGE_SECTIONS.get(role)
@@ -2787,8 +2811,8 @@ def judge_output(repo: Repo, item: str, st: dict, stage: dict, roles: set[str], 
         lines = msg.splitlines()
         span = _section_span(lines, heading)
         if span is None:
-            return [f"{o}: end with your section as your final message, from its `## {heading}` heading to its VERDICT "
-                    f"line; the engine writes it into {o}"]
+            return [f"{o}: make your section your report, from its `## {heading}` heading to its VERDICT line; the "
+                    f"engine writes it into {o}"]
         new = _unfence(lines[span[0]:span[1]])
         tpl_text = tpl.read_text(encoding="utf-8")
         # sections no judge owns (a re-check log, observations) are shared: each judge's new lines are appended
@@ -2819,12 +2843,16 @@ def judge_output(repo: Repo, item: str, st: dict, stage: dict, roles: set[str], 
         lines = msg.splitlines()
         first = next((i for i, line in enumerate(lines) if line.startswith("<!-- concordia:")), None)
         if first is None:
-            return [f"{o}: end with the whole file as your final message, from its first line `<!-- concordia: ...`; "
-                    f"the engine writes it"]
+            return [f"{o}: make the whole file your report, from its first line `<!-- concordia: ...`; the engine "
+                    f"writes it"]
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text("\n".join(_unfence(lines[first:])) + "\n", encoding="utf-8")
         return []
     ev = repo.item_dir(item) / "evidence" / f"{stage['name']}-{role}.md"
+    if not re.search(r"(?m)^VERDICT:", msg):
+        # every judge's report ends with a verdict; without one, what was captured is not the report
+        return [f"evidence/{ev.name}: what reached the engine has no VERDICT line, so it is not your report; make your "
+                f"whole report, through its VERDICT line, the message you hand back or your final message"]
     ev.parent.mkdir(parents=True, exist_ok=True)
     ev.write_text(msg.strip() + "\n", encoding="utf-8")
     return []
@@ -2859,22 +2887,57 @@ class file_lock:
         self.lock.unlink(missing_ok=True)
 
 
-def stop_artifacts(repo: Repo, hook: dict) -> list[str]:
-    """SubagentStop: the stage's outputs exist and pass their checks. Returns problems (exit 2 if any). A judging
-    role's output is first written from its final message."""
+def stage_role(repo: Repo, hook: dict) -> tuple | None:
+    """(item, state, stage, roles, role) when the hook's agent is a role of the current item's stage in progress."""
     role = role_of(hook.get("agent_type"))
     item = repo.current
-    if not item or not (repo.engine.root / "agents" / f"{role}.md").exists():
-        return []
+    if not role or not item or not (repo.engine.root / "agents" / f"{role}.md").exists():
+        return None
     st = derive(repo, item)
     if not st.get("kind") or st.get("stage_status") != "in_progress":
-        return []
+        return None
     prof = repo.engine.profile(st["kind"])
     s = stage_by_name(prof, st["stage"]) or {}
     roles = allowed_roles(prof, conditions(repo, item), s)
-    if role not in roles:
+    return (item, st, s, roles, role) if role in roles else None
+
+
+def handback_mark(repo: Repo, hook: dict) -> Path | None:
+    """Where handback-guard notes that it wrote this agent's report, so artifact-guard does not write it again from a
+    transcript that may not hold the hand-back yet (Claude Code writes transcripts asynchronously)."""
+    agent = re.sub(r"[^A-Za-z0-9_.-]", "_", str(hook.get("agent_id") or ""))
+    return cache_dir(repo) / "handback" / agent if agent.strip("._") else None
+
+
+def guard_handback(repo: Repo, hook: dict) -> dict | None:
+    """PreToolUse on SubagentHandback: a judging role's report is its output. The engine writes it where it belongs
+    before the report is delivered, and refuses a report it cannot place, so the role hands back a corrected one."""
+    if role_of(hook.get("agent_type")) not in JUDGING_ROLES:
+        return None
+    ctx = stage_role(repo, hook)
+    if not ctx:
+        return None
+    item, st, s, roles, role = ctx
+    problems = judge_output(repo, item, st, s, roles, role, hook)
+    if problems:
+        return deny("Your report was not delivered. " + "; ".join(problems) + ". Hand back the corrected report.")
+    mark = handback_mark(repo, hook)
+    if mark:
+        mark.parent.mkdir(parents=True, exist_ok=True)
+        mark.write_text(json.dumps({"item": item, "stage": s.get("name"), "role": role,
+                                    "sha256": sha256_text(final_message(hook))}) + "\n", encoding="utf-8")
+    return None
+
+
+def stop_artifacts(repo: Repo, hook: dict) -> list[str]:
+    """SubagentStop: the stage's outputs exist and pass their checks. Returns problems (exit 2 if any). A judging
+    role's output is first written from its report, unless handback-guard already wrote it."""
+    ctx = stage_role(repo, hook)
+    if not ctx:
         return []
-    if role in JUDGING_ROLES:
+    item, st, s, roles, role = ctx
+    mark = handback_mark(repo, hook)
+    if role in JUDGING_ROLES and not (mark and mark.exists()):
         problems = judge_output(repo, item, st, s, roles, role, hook)
         if problems:
             return problems
@@ -3212,8 +3275,9 @@ def main(argv: list[str] | None = None) -> int:
 
 def run_hook(repo: Repo, name: str) -> int:
     hook = json.loads(sys.stdin.read() or "{}")
-    if name in ("gate-guard", "budget-guard", "git-guard", "path-guard"):
-        fn = {"gate-guard": guard_agent, "budget-guard": guard_budget, "git-guard": guard_bash, "path-guard": guard_path}[name]
+    if name in ("gate-guard", "budget-guard", "git-guard", "path-guard", "handback-guard"):
+        fn = {"gate-guard": guard_agent, "budget-guard": guard_budget, "git-guard": guard_bash, "path-guard": guard_path,
+              "handback-guard": guard_handback}[name]
         try:
             out = fn(repo, hook)
         except UserError as e:

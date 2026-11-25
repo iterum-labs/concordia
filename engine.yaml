@@ -3,7 +3,7 @@
 # repo tightens budgets in its quality bar.
 
 schema: 1
-engine_version: 0.1.7
+engine_version: 0.1.8
 
 tiers:                               # profile stage tier → model passed on the spawn call
   judgment: opus                     # or fable where the plan offers it

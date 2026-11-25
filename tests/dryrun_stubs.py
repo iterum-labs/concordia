@@ -1045,7 +1045,7 @@ def inception_run(keep: Path | None = None, verbose: bool = False, memory: str |
     }
     decisions = {"design": ["reject:ADR-002 says nothing about two people editing roster.json at once; state the consequence or choose a store with locking", "approve"]}
     return DryRun("empty", "inception", INC, "Roster: who is on call this week; stdlib Python CLI; one JSON file; one part-time maintainer",
-                  stubs, decisions, keep=keep, verbose=verbose, memory=memory)
+                  stubs, decisions, keep=keep, verbose=verbose, memory=memory, handback=True)
 
 
 # =============================================================================== discovery · DISC-1
@@ -1506,7 +1506,8 @@ def disc_verifier_design(run: DryRun, attempt: int) -> None:
     missing = [ce.col(r, "evidence") for r in ce.rows(ce.table_under(arch, "Module map")) if ce.col(r, "evidence") and not (run.root / ce.col(r, "evidence")).exists()]
     run.answer("verifier", "# Detected capabilities, executed once\n\n" +
               "\n".join(f"- {n}: {'exit 0' if r.get('ok') else 'FAILED ' + str(r.get('rc', r.get('reason')))}" for n, r in results.items()) +
-              f"\n\nModule-map evidence paths missing: {missing or 'none'}\n")
+              f"\n\nModule-map evidence paths missing: {missing or 'none'}\n\n" +
+              f"VERDICT: {'pass' if all(r.get('ok') for r in results.values()) and not missing else 'fail'}\n")
     run.must(not missing, f"architect's module map cites files that do not exist: {missing}")
 
 

@@ -22,7 +22,7 @@ You read the diff the way an attacker reads a changelog: looking for the new ent
 | Memory | Accepted risks, recurring categories by module. |
 
 ## Output contract
-Your section of `60-review.md`, from its `## Security review` heading to its VERDICT line, as your final message. You have no Write: the engine writes the section into the file when you stop, then checks the file, and sends you back with the problems if the check fails. Rows for the shared *Re-check log* and *Observations outside the diff* go under those headings after your section, and the engine adds them; nothing else in the file is yours. The section holds:
+Your section of `60-review.md`, from its `## Security review` heading to its VERDICT line, as your report: the message you hand back with SubagentHandback, or, where Claude Code does not give you that tool, your final message. You have no Write: the engine writes the section into the file when you send it, then checks the file, and sends you back with the problems if the check fails. Rows for the shared *Re-check log* and *Observations outside the diff* go under those headings after your section, and the engine adds them; nothing else in the file is yours. The section holds:
 1. **Findings** `F-n`: file:line · severity (`blocker | major | minor`) · category or CWE · threat-model row it relates to, or `unmodelled` · exploit sketch in one sentence · smallest fix · status.
 2. **Audit**: each advisory and secret-scan hit with severity and disposition (`fix` / `accept` with reason and name).
 3. **Threat-model conformance**: each mitigation the model assigned to a `D-n` in this diff, marked `present | absent | partial`.
