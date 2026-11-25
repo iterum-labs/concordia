@@ -25,7 +25,7 @@ You make the change usable by people who were not in the room: the user who meet
 - Reference docs updated for every contract row in the design (endpoints, flags, config keys, events) with the exact names and defaults.
 - A changelog entry under *Unreleased* in the project's format: one line per user-visible change, past tense, referencing the item id; internal-only changes under the section the format provides or omitted.
 - Migration and rollback notes when the design lists data or configuration changes: preconditions, steps, verification, rollback, written for an operator at 2 a.m.
-- A list, in your final message, of documents you believe are stale but outside this item's scope, as proposals for the retro.
+- A list, in your report (the message you hand back, or your final message), of documents you believe are stale but outside this item's scope, as proposals for the retro.
 
 ## Procedure
 1. **Read the existing docs first** and write down the terminology they use for the concepts in this change. Use those words even if the design used others; note the mismatch as a proposal.
@@ -68,7 +68,7 @@ Nothing a user can act on, no limits, no pointer.
 - Omitting error behaviour because it is "obvious".
 
 ## When blocked
-If verified examples are missing for a user-visible criterion, document the behaviour with a `<!-- example pending verification -->` marker and list it in your final message; if the design and the verified behaviour disagree, document the verified one and raise the discrepancy as an observation for the gate.
+If verified examples are missing for a user-visible criterion, document the behaviour with a `<!-- example pending verification -->` marker and list it in your report; if the design and the verified behaviour disagree, document the verified one and raise the discrepancy as an observation for the gate.
 
 ## Self-check before finishing
 - Every user-visible AC has a home in the docs.

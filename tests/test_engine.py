@@ -815,7 +815,7 @@ class TestEvidence(RepoCase):
         self.assertEqual(cp.returncode, 1); self.assertIn("does not exist", cp.stderr + cp.stdout)
 
 
-PRE_TOOL_GUARDS = ["gate-guard", "budget-guard", "git-guard", "path-guard"]
+PRE_TOOL_GUARDS = ["gate-guard", "budget-guard", "git-guard", "path-guard", "handback-guard"]
 STOP_HOOKS = ["artifact-guard", "test-guard", "task-guard", "cost-meter"]
 
 
@@ -1301,6 +1301,75 @@ class TestJudgeOutput(RepoCase):
         self.assertEqual(self.judge(item, st, design, ["architect", "design-reviewer"], "design-reviewer", "No defect.\nVERDICT: approve"), [])
         self.assertEqual((self.repo.item_dir(item) / "evidence" / "design-design-reviewer.md").read_text(), "No defect.\nVERDICT: approve\n")
 
+    def test_evidence_needs_a_verdict_line(self):
+        # the live failure: a reviewer's opening remark was saved as its review
+        item, st, _ = self.stage("verify")
+        design = ce.stage_by_name(self.repo.engine.profile("feature"), "design")
+        probs = self.judge(item, st, design, ["architect", "design-reviewer"], "design-reviewer",
+                           "I'll start by reading the ask, frame, and template.")
+        self.assertTrue(probs and "VERDICT" in probs[0])
+        self.assertFalse((self.repo.item_dir(item) / "evidence" / "design-design-reviewer.md").exists())
+
+    def handback(self, role, message, agent_id="agent-1"):
+        return {"hook_event_name": "PreToolUse", "tool_name": "SubagentHandback", "agent_type": f"concordia:{role}",
+                "agent_id": agent_id, "cwd": str(self.root), "tool_input": {"message": message}}
+
+    def test_a_judge_report_handed_back_is_written_before_it_is_delivered(self):
+        item, _, _ = self.stage("review")
+        path = self.repo.item_dir(item) / "60-review.md"
+        self.assertIsNone(ce.guard_handback(self.repo, self.handback("code-reviewer", self.CODE)))
+        self.assertIn("| F-1 | src/a.py:3 | minor |", path.read_text())
+        # at SubagentStop the report is not taken again from closing text or a transcript that lags
+        before = path.read_text()
+        stop = {"agent_type": "concordia:code-reviewer", "agent_id": "agent-1", "last_assistant_message": "Handed back."}
+        self.assertEqual([p for p in ce.stop_artifacts(self.repo, stop) if "Code review" in p], [])
+        self.assertEqual(path.read_text(), before)
+        # a report the engine cannot place is refused, so the role hands back a corrected one
+        out = ce.guard_handback(self.repo, self.handback("code-reviewer", "LGTM", "agent-2"))
+        reason = out["hookSpecificOutput"]["permissionDecisionReason"]
+        self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertIn("not delivered", reason); self.assertIn("`## Code review`", reason)
+        self.assertFalse(ce.handback_mark(self.repo, {"agent_id": "agent-2"}).exists())
+        # roles that write their own files, and agents outside the stage, hand back freely
+        self.assertIsNone(ce.guard_handback(self.repo, self.handback("implementer", "done")))
+        self.assertIsNone(ce.guard_handback(self.repo, self.handback("design-reviewer", "anything")))
+        self.assertIsNone(ce.guard_handback(self.repo, {**self.handback("code-reviewer", "x"), "agent_type": "Explore"}))
+
+    def test_the_handback_guard_is_wired_on_its_tool(self):
+        hooks = json.loads((ENGINE / "hooks" / "hooks.json").read_text())["hooks"]["PreToolUse"]
+        entry = next(h for h in hooks if h["matcher"] == "SubagentHandback")
+        self.assertIn("handback-guard.py", entry["hooks"][0]["command"])
+        self.assertEqual(entry["hooks"][0]["onFailure"], "block")
+
+    def test_transcript_report_is_the_last_delivered_handback(self):
+        # the live transcript's shape: a remark before a tool call, thinking, then the report through SubagentHandback
+        def msg(i, *blocks):
+            return {"type": "assistant", "message": {"role": "assistant", "id": i, "content": list(blocks)}}
+
+        def result(tid, error=False):
+            return {"type": "user", "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": tid, "is_error": error, "content": "x"}]}}
+
+        def hb(tid, text):
+            return {"type": "tool_use", "id": tid, "name": "SubagentHandback", "input": {"message": text}}
+        lines = [msg("m1", {"type": "text", "text": "I'll start by reading the ask."}),
+                 msg("m1", {"type": "tool_use", "id": "t1", "name": "Read", "input": {}}), result("t1"),
+                 {"type": "api-request-blob", "message": {"role": "assistant", "content": [{"type": "text", "text": "replayed"}]}},
+                 msg("m2", {"type": "thinking", "thinking": ""}), msg("m2", hb("t2", "draft\nVERDICT: approve")), result("t2", True),
+                 msg("m3", {"type": "thinking", "thinking": ""}), msg("m3", hb("t3", "## Design review\nVERDICT: changes-required")),
+                 result("t3")]
+        tp = self.tmp / "agent.jsonl"
+        tp.write_text("\n".join(json.dumps(line) for line in lines) + "\n")
+        report = "## Design review\nVERDICT: changes-required"
+        self.assertEqual(ce.transcript_report(str(tp)), ("handback", report))
+        self.assertEqual(ce.final_message({"agent_transcript_path": str(tp)}), report)
+        # closing text after the hand-back is not the report
+        self.assertEqual(ce.final_message({"agent_transcript_path": str(tp), "last_assistant_message": "Done."}), report)
+        tp.write_text("\n".join(json.dumps(line) for line in lines[:3]) + "\n")
+        self.assertEqual(ce.transcript_report(str(tp)), ("", ""))
+        self.assertEqual(ce.final_message({"agent_transcript_path": str(tp)}), "")
+        self.assertEqual(ce.final_message(self.handback("verifier", "the report")), "the report")
+
     def test_final_message_falls_back_to_the_transcript(self):
         msg = lambda i, *blocks: {"type": "assistant", "message": {"role": "assistant", "id": i, "content": list(blocks)}}  # noqa: E731
         lines = [msg("m1", {"type": "text", "text": "thinking aloud"}), msg("m1", {"type": "tool_use", "name": "Read", "input": {}}),
@@ -1471,6 +1540,8 @@ class TestOutsideConcordia(unittest.TestCase):
                          ("path-guard", {"tool_name": "Read", "tool_input": {"file_path": str(tmp / "a.txt")}}),
                          ("gate-guard", {"tool_name": "Agent", "tool_input": {"subagent_type": "general-purpose"}}),
                          ("budget-guard", {"tool_name": "Agent", "tool_input": {"subagent_type": "general-purpose"}}),
+                         ("handback-guard", {"tool_name": "SubagentHandback", "agent_type": "concordia:design-reviewer",
+                                             "agent_id": "a1", "tool_input": {"message": "VERDICT: approve"}}),
                          ("cost-meter", {"hook_event_name": "Stop", "session_id": "s", "transcript_path": str(tmp / "none.jsonl")}),
                          ("artifact-guard", {"hook_event_name": "SubagentStop", "agent_type": "concordia:analyst"}),
                          ("test-guard", {"hook_event_name": "SubagentStop", "agent_type": "concordia:implementer"}),

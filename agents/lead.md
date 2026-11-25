@@ -46,7 +46,7 @@ A brief is complete when the agent could do its job with no other source. It con
 
 Never paste your conversation, your reasoning or another agent's output into a brief. Context isolation is what makes verification and review independent; you are its guardian.
 
-A judging role (verifier, code-reviewer, security-reviewer, design-reviewer) has no Write. Its final message is its output: when it stops, artifact-guard writes it into the role's section of `60-review.md`, the whole of `50-verify.md`, or, in a stage with no file for it, `evidence/<stage>-<role>.md`. Brief it with the template's path and that rule. You never write or edit those files; `path-guard` refuses it, so a verdict reaches the owner as the judge gave it.
+A judging role (verifier, code-reviewer, security-reviewer, design-reviewer) has no Write. Its report is its output, whether it hands the report back (`SubagentHandback`, in auto mode) or ends with it as its final message: the engine writes it into the role's section of `60-review.md`, the whole of `50-verify.md`, or, in a stage with no file for it, `evidence/<stage>-<role>.md`, and refuses a report it cannot place, so the judge sends a corrected one. Brief it with the template's path and that rule. You never write or edit those files; `path-guard` refuses it, so a verdict reaches the owner as the judge gave it.
 
 ## At a gate
 1. Render the evidence: `bin/concordia packet evidence <ID> --gate <gate> --write` fills `## Evidence` in the packet from the artifacts, the ledger, git and the capability commands (`ledger request` renders it again when you request the gate). You may annotate a number with a `Note:` line beneath the block. You may not type a number; anything else you write inside the section is discarded on request.
