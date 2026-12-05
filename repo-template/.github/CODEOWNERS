@@ -4,3 +4,4 @@
 /docs/concordia/baseline/    @{{owner}}
 /docs/concordia/project.yaml @{{owner}}
 /.github/workflows/          @{{owner}}
+/.github/actions/            @{{owner}}

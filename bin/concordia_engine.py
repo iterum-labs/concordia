@@ -35,7 +35,7 @@ except ImportError:  # pragma: no cover
     sys.stderr.write("concordia: PyYAML is required (pip install pyyaml)\n")
     sys.exit(1)
 
-ENGINE_VERSION = "0.1.8"
+ENGINE_VERSION = "0.1.9"
 STAGES = ["frame", "design", "plan", "build", "verify", "review", "release", "learn"]
 KINDS = ["feature", "bugfix", "refactor", "spike", "hotfix", "chore", "inception", "discovery"]
 PREFIX = {"feature": "FEAT", "bugfix": "BUG", "refactor": "REF", "spike": "SPK", "hotfix": "HOT",
@@ -51,8 +51,21 @@ AGENT_EVENTS = {"stage.entered", "stage.exited", "gate.requested", "loop.started
                 "action.requested", "baseline.proposed", "stage.cost", "note", "engine.upgraded", "item.created",
                 "item.completed", "checkpoint"}
 DEFAULT_PROTECTED = [".claude/**", "docs/concordia/**/ledger.jsonl", "docs/concordia/**/state.json",
-                     "docs/concordia/engine.lock", "docs/concordia/project.yaml", ".github/workflows/**", ".env", ".env.*",
-                     "**/secrets/**"]
+                     "docs/concordia/engine.lock", "docs/concordia/project.yaml", ".github/workflows/**", ".github/actions/**",
+                     ".github/CODEOWNERS", "docs/concordia/baseline/approvers", ".env", ".env.*", "**/secrets/**"]
+# Files the engine keeps current. init writes them; upgrade rewrites one only while it is unchanged since the engine
+# wrote it (its hash is in engine.lock, or is one an earlier engine wrote), and reports an edited one instead.
+ENGINE_FILES = (".github/actions/concordia-engine/action.yml", ".github/workflows/concordia-gates.yml",
+                ".github/workflows/concordia-resume.yml", ".github/workflows/ci.yml")
+# SHA-256 of what earlier engines wrote for those files, so repositories initialised before engine.lock recorded
+# file hashes can still be upgraded in place.
+EARLIER_ENGINE_FILES = {
+    ".github/workflows/concordia-gates.yml": {"5ca22bf29dfaee8d8d4a4171d28353a861b704e70e0f2b64c60fab6fedb3a0e0"},
+    ".github/workflows/concordia-resume.yml": {"b92bb764458f0cad3b188f224e7fb11208b4e52e63d7f082a42cc40ada8a2d46",
+                                               "d36a232b3f662a033e4fc642ceb0faa576652338f242016cf6c3ac5f98ab7a41"},
+    ".github/workflows/ci.yml": {"d92e1b2d66f3fb7bceb802b9fecaa1249d3713040c3fa7038ce3ac947b14a5c6"},
+}
+UNPINNED_ENGINE = "0" * 40
 PROTECTION_MODES = ("required", "solo")
 REQUIRED_DENY = ["Bash(git push --force*)", "Bash(git push -f *)", "Bash(git commit --no-verify*)",
                  "Edit(.claude/**)", "Write(.claude/**)", "Edit(**/ledger.jsonl)", "Write(**/ledger.jsonl)",
@@ -270,6 +283,12 @@ class Engine:
             if p.exists():
                 return p
         raise UserError(f"template not found: {name}")
+
+    def commit(self) -> str | None:
+        """The engine's git commit when it runs from a git checkout. CI installs exactly this commit (the pin in
+        .github/actions/concordia-engine), so it must also exist in the repository CONCORDIA_ENGINE_REPO names."""
+        sha = git(self.root, "rev-parse", "HEAD") if (self.root / ".git").exists() else ""
+        return sha if re.fullmatch(r"[0-9a-f]{40}", sha) else None
 
     def checksum(self) -> str:
         h = hashlib.sha256()
@@ -1337,6 +1356,28 @@ def doctor(repo: Repo, quick: bool = False) -> dict:
     lock = repo.lock
     add("Engine lock matches installed plugin", bool(lock) and lock.get("engine_version") == eng.version and lock.get("checksum") == eng.checksum(),
         f"lock {lock.get('engine_version', 'none')}/{lock.get('checksum', '')} vs installed {eng.version}/{eng.checksum()}")
+    action = repo.root / ENGINE_FILES[0]
+    act = action.read_text(encoding="utf-8") if action.exists() else ""
+    sha = (re.search(r'ENGINE_SHA: "([0-9a-f]{40})"', act) or [None, ""])[1]
+    ver = (re.search(r'ENGINE_VERSION: "([^"]+)"', act) or [None, ""])[1]
+    pinned: bool | None = bool(sha) and sha != UNPINNED_ENGINE and ver == lock.get("engine_version")
+    detail = (f"{ENGINE_FILES[0]} is missing: run concordia upgrade" if not act else
+              "no engine commit is pinned: run concordia upgrade from a git checkout of the engine" if not sha or sha == UNPINNED_ENGINE else
+              f"it installs {ver} but engine.lock pins {lock.get('engine_version')}: run concordia upgrade" if ver != lock.get("engine_version") else
+              f"{ver} at {sha[:12]}")
+    if pinned and (eng.root / ".git").exists():
+        # CI refuses a commit whose engine.yaml names another version; say so here first, where it can be checked
+        shown = git(eng.root, "show", f"{sha}:engine.yaml")
+        if shown and f"engine_version: {ver}" not in shown.splitlines():
+            pinned, detail = None, (f"the pinned commit {sha[:12]} is not engine {ver}, so CI will refuse it: commit and tag the "
+                                    f"engine, then run concordia upgrade")
+    add("CI installs the engine at a pinned commit", pinned, detail)
+    ok, detail = engine_repo_variable(repo, quick)
+    add("Repository variable CONCORDIA_ENGINE_REPO", ok, detail)
+    by_tag = engine_installed_by_tag(repo)
+    add("Workflows install the engine through the pinned action", True if not by_tag else None,
+        f"{', '.join(by_tag)} still clone the engine by tag; use `uses: ./.github/actions/concordia-engine` as the engine's "
+        f"repo-template does" if by_tag else "")
     settings = read_json(repo.root / ".claude" / "settings.json", {}) or {}
     deny = set((settings.get("permissions") or {}).get("deny") or [])
     ask = set((settings.get("permissions") or {}).get("ask") or [])
@@ -1478,6 +1519,20 @@ def branch_protection(repo: Repo, quick: bool = False) -> tuple[bool | None, str
     return ok, "checks and ≥1 review" if ok else "missing required checks or reviews"
 
 
+def engine_repo_variable(repo: Repo, quick: bool = False) -> tuple[bool | None, str]:
+    """CI installs the engine from the repository variable CONCORDIA_ENGINE_REPO and fails closed without it. Yellow,
+    not red, when it is unset: nothing local depends on it."""
+    fix = "set it: gh variable set CONCORDIA_ENGINE_REPO --body <the engine's git URL>"
+    if quick or not shutil.which("gh"):
+        return None, f"gh not available or --quick; if CI fails at the engine install, {fix}"
+    if not git(repo.root, "remote", "get-url", "origin"):
+        return None, f"no origin remote yet; after the first push, {fix}"
+    cp = sh(["gh", "variable", "get", "CONCORDIA_ENGINE_REPO"], cwd=repo.root)
+    if cp.returncode == 0 and cp.stdout.strip():
+        return True, cp.stdout.strip()[:120]
+    return None, f"not set, so CI stops at the engine install; {fix}"
+
+
 def workflow_push_scope(repo: Repo, quick: bool = False) -> tuple[bool | None, str]:
     """GitHub refuses a push over HTTPS that adds or changes `.github/workflows/*` when the OAuth token lacks the
     `workflow` scope, and gh does not request that scope by default. Red only while workflow changes wait to be
@@ -1509,6 +1564,72 @@ def workflow_push_scope(repo: Repo, quick: bool = False) -> tuple[bool | None, s
     if pending:
         return False, f"gh token lacks the workflow scope and workflow files are not on GitHub yet, so the push will be refused: {fix}"
     return None, f"gh token lacks the workflow scope; a later engine upgrade that changes workflows will need it: {fix}"
+
+
+def engine_file(engine: Engine, rel: str) -> str:
+    """An engine file as this engine writes it: the template, with the engine's commit and version filled in."""
+    text = (engine.root / "repo-template" / rel).read_text(encoding="utf-8")
+    return text.replace("{{engine_sha}}", engine.commit() or UNPINNED_ENGINE).replace("{{engine_version}}", engine.version)
+
+
+def engine_files_plan(repo: Repo) -> dict:
+    """What upgrade does to each engine file: write (absent), rewrite (unchanged since an engine wrote it), keep (you
+    changed it; reported, never overwritten) or same."""
+    recorded = (repo.lock.get("files") or {}) if isinstance(repo.lock.get("files"), dict) else {}
+    plan: dict[str, list[str]] = {"write": [], "rewrite": [], "keep": [], "same": []}
+    for rel in ENGINE_FILES:
+        p = repo.root / rel
+        if not p.exists():
+            plan["write"].append(rel)
+            continue
+        cur = p.read_text(encoding="utf-8")
+        if cur == engine_file(repo.engine, rel):
+            plan["same"].append(rel)
+        elif sha256_text(cur) == recorded.get(rel) or sha256_text(cur) in EARLIER_ENGINE_FILES.get(rel, set()):
+            plan["rewrite"].append(rel)
+        else:
+            plan["keep"].append(rel)
+    return plan
+
+
+def engine_lock(repo: Repo) -> dict:
+    """engine.lock for the installed engine: its version, checksum and commit, and the hash of each engine file that
+    holds what this engine writes, so a later upgrade knows it may replace it."""
+    files = {rel: sha256_text(engine_file(repo.engine, rel)) for rel in ENGINE_FILES
+             if (repo.root / rel).exists() and (repo.root / rel).read_text(encoding="utf-8") == engine_file(repo.engine, rel)}
+    return {"engine_version": repo.engine.version, "checksum": repo.engine.checksum(),
+            "engine_commit": repo.engine.commit(), "files": files, "pinned_at": now()}
+
+
+def engine_installed_by_tag(repo: Repo) -> list[str]:
+    """Workflows that still clone the engine by its version tag (engines before 0.1.9), unpinned by commit."""
+    wf = repo.root / ".github" / "workflows"
+    return sorted(norm(p, repo.root) for p in (sorted(wf.glob("*.yml")) + sorted(wf.glob("*.yaml")) if wf.exists() else [])
+                  if re.search(r"git clone[^\n]*concordia-engine", p.read_text(encoding="utf-8", errors="ignore")))
+
+
+def cmd_upgrade(repo: Repo, dry_run: bool) -> dict:
+    lock = repo.lock
+    plan = engine_files_plan(repo)
+    diff = {"from": lock.get("engine_version"), "to": repo.engine.version, "checksum_changed": lock.get("checksum") != repo.engine.checksum(),
+            "pending_gates": [i for i in repo.items() if derive(repo, i).get("pending_gate")],
+            "engine_commit": repo.engine.commit(), "engine_files": {k: v for k, v in plan.items() if v and k != "same"}}
+    if diff["engine_commit"]:
+        # the commit CI will install; anything but the release tag is worth a second look before it is pinned
+        diff["engine_commit_tag"] = git(repo.engine.root, "describe", "--exact-match", "--tags", diff["engine_commit"]) or None
+    if dry_run:
+        return diff
+    if diff["pending_gates"]:
+        raise UserError("refusing to upgrade while gates are pending: " + ", ".join(diff["pending_gates"]))
+    for rel in plan["write"] + plan["rewrite"]:
+        dst = repo.root / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_text(engine_file(repo.engine, rel), encoding="utf-8")
+    write_json(repo.docs / "engine.lock", engine_lock(repo))
+    for i in repo.items():
+        ledger_append(repo, i, "engine.upgraded", {"from": diff["from"], "to": diff["to"]})
+    diff["by_tag"] = engine_installed_by_tag(repo)
+    return diff
 
 
 def cmd_init(repo: Repo, force_settings: bool = False, solo: bool = False) -> list[str]:
@@ -1556,7 +1677,9 @@ def cmd_init(repo: Repo, force_settings: bool = False, solo: bool = False) -> li
             skipped.append(rel.as_posix())
             continue
         dst.parent.mkdir(parents=True, exist_ok=True)
-        if rel.as_posix() in OWNER_FILES and owner:
+        if rel.as_posix() in ENGINE_FILES:
+            dst.write_text(engine_file(repo.engine, rel.as_posix()), encoding="utf-8")
+        elif rel.as_posix() in OWNER_FILES and owner:
             dst.write_text(p.read_text(encoding="utf-8").replace("{{owner}}", owner), encoding="utf-8")
         elif rel.as_posix() == "docs/concordia/project.yaml" and solo:
             dst.write_text(p.read_text(encoding="utf-8").replace("  protection: required\n", "  protection: solo\n"), encoding="utf-8")
@@ -1573,7 +1696,7 @@ def cmd_init(repo: Repo, force_settings: bool = False, solo: bool = False) -> li
     (repo.docs / "proposals").mkdir(parents=True, exist_ok=True)
     lock = repo.docs / "engine.lock"
     if not lock.exists():
-        write_json(lock, {"engine_version": repo.engine.version, "checksum": repo.engine.checksum(), "pinned_at": now()})
+        write_json(lock, engine_lock(repo))
         written.append("docs/concordia/engine.lock")
     return [f"written: {w}" for w in written] + [f"merged: {m}" for m in merged] + [f"skipped (exists): {s}" for s in skipped]
 
@@ -3253,18 +3376,17 @@ def main(argv: list[str] | None = None) -> int:
         if a.cmd == "cost":
             _print(cost_summary(repo, a.item or repo.current)); return 0
         if a.cmd == "upgrade":
-            lock = repo.lock
-            diff = {"from": lock.get("engine_version"), "to": repo.engine.version, "checksum_changed": lock.get("checksum") != repo.engine.checksum(),
-                    "pending_gates": [i for i in repo.items() if derive(repo, i).get("pending_gate")]}
+            diff = cmd_upgrade(repo, a.dry_run)
             _print(diff)
             if a.dry_run:
                 return 0
-            if diff["pending_gates"]:
-                raise UserError("refusing to upgrade while gates are pending: " + ", ".join(diff["pending_gates"]))
-            write_json(repo.docs / "engine.lock", {"engine_version": repo.engine.version, "checksum": repo.engine.checksum(), "pinned_at": now()})
-            for i in repo.items():
-                ledger_append(repo, i, "engine.upgraded", {"from": diff["from"], "to": diff["to"]})
-            print("lock rewritten"); return 0
+            changed = diff["engine_files"].get("write", []) + diff["engine_files"].get("rewrite", [])
+            print("lock rewritten" + (f"; engine files written: {', '.join(changed)}" if changed else ""))
+            for rel in diff["engine_files"].get("keep", []):
+                print(f"kept {rel}: you changed it, so apply the engine's version by hand (repo-template/{rel})")
+            for rel in diff["by_tag"]:
+                print(f"{rel} still clones the engine by tag: use `uses: ./.github/actions/concordia-engine` (see the engine's repo-template)")
+            return 0
         if a.cmd == "hook":
             return run_hook(repo, a.name)
     except UserError as e:

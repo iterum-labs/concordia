@@ -1,7 +1,9 @@
 # GitHub surface for gates. A pull-request review whose body begins with
 #   /concordia:gate <approve|approve-with-changes|reject> <gate> "<note>"
 # becomes the same gate.decided ledger event the terminal skill writes, then the resume workflow is dispatched.
-# Only reviewers listed in docs/concordia/baseline/approvers (one GitHub login per line) may decide.
+# Only reviewers listed in docs/concordia/baseline/approvers (one GitHub login per line) may decide. That list is read
+# from the default branch, never from the pull request, so a change to it on an item branch decides nothing.
+# Engine-owned: concordia upgrade rewrites this file unless you have changed it.
 name: concordia-gates
 on:
   pull_request_review:
@@ -16,29 +18,42 @@ jobs:
     runs-on: ubuntu-latest
     env:
       CONCORDIA_CI: "1"
+      # Event values reach the shell only through the environment, never as ${{ }} inside run: (script injection).
+      PR_BRANCH: ${{ github.event.pull_request.head.ref }}
+      REVIEWER: ${{ github.event.review.user.login }}
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.pull_request.head.ref }}
-          token: ${{ secrets.CONCORDIA_GATES_TOKEN || secrets.GITHUB_TOKEN }}
-      - name: Install the pinned engine
+      - name: Check the branch name
         run: |
           set -euo pipefail
-          VERSION=$(python3 -c "import json;print(json.load(open('docs/concordia/engine.lock'))['engine_version'])")
-          git clone --depth 1 --branch "v${VERSION}" "${{ vars.CONCORDIA_ENGINE_REPO || 'https://github.com/OWNER/concordia-engine' }}" .concordia-engine
-          python3 -m pip install --quiet pyyaml
-          echo "$PWD/.concordia-engine/bin" >> "$GITHUB_PATH"
+          [[ "$PR_BRANCH" =~ ^[a-z]+/[A-Z]+-[0-9]+(/track-[0-9]+)?$ ]] \
+            || { echo "::error::Not a Concordia item branch: $PR_BRANCH"; exit 1; }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.ref }}
+          persist-credentials: false
+      - name: Read the approvers from the default branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: .concordia-base
+          sparse-checkout: docs/concordia/baseline/approvers
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Install the pinned engine
+        uses: ./.github/actions/concordia-engine
+        with:
+          engine-repo: ${{ vars.CONCORDIA_ENGINE_REPO }}
       - name: Verify the reviewer may decide gates
         run: |
           set -euo pipefail
-          grep -qx "${{ github.event.review.user.login }}" docs/concordia/baseline/approvers \
-            || { echo "::error::${{ github.event.review.user.login }} is not an approver"; exit 1; }
+          grep -qxF -- "$REVIEWER" .concordia-base/docs/concordia/baseline/approvers \
+            || { echo "::error::$REVIEWER is not an approver on the default branch"; exit 1; }
       - name: Record the decision
         id: record
         env:
           BODY: ${{ github.event.review.body }}
           REVIEW_ID: ${{ github.event.review.id }}
-          PR_BRANCH: ${{ github.event.pull_request.head.ref }}
+          PUSH_TOKEN: ${{ secrets.CONCORDIA_GATES_TOKEN || secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           # Parse: /concordia:gate <decision> <gate> "<note>"
@@ -50,9 +65,12 @@ jobs:
           git config user.name "concordia-gates"; git config user.email "concordia-gates@users.noreply.github.com"
           git add "docs/concordia/work/$ITEM/ledger.jsonl" "docs/concordia/work/$ITEM/state.json"
           git commit -m "chore($ITEM): gate $GATE $DECISION (github review $REVIEW_ID)"
-          git push origin "HEAD:$PR_BRANCH"
+          # The checkout keeps no credentials; the token is used for this one push.
+          AUTH=$(printf 'x-access-token:%s' "$PUSH_TOKEN" | base64 -w0); echo "::add-mask::$AUTH"
+          git -c "http.$GITHUB_SERVER_URL/.extraheader=AUTHORIZATION: basic $AUTH" push origin "HEAD:$PR_BRANCH"
           echo "item=$ITEM" >> "$GITHUB_OUTPUT"
       - name: Resume the item
-        run: gh workflow run concordia-resume.yml -f item="${{ steps.record.outputs.item }}" -r "${{ github.event.pull_request.head.ref }}"
         env:
+          ITEM: ${{ steps.record.outputs.item }}
           GH_TOKEN: ${{ secrets.CONCORDIA_GATES_TOKEN || secrets.GITHUB_TOKEN }}
+        run: gh workflow run concordia-resume.yml -f item="$ITEM" -r "$PR_BRANCH"
