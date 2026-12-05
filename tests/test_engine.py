@@ -1553,6 +1553,108 @@ class TestOutsideConcordia(unittest.TestCase):
                 shutil.rmtree(tmp, ignore_errors=True)
 
 
+class TestWorkflowHardening(RepoCase):
+    """The engine's workflows (design review of INC-1, security.md T-19 and T-20): event values never reach a shell as
+    expressions, no checkout keeps credentials, the approvers come from the default branch, and the engine is installed
+    at a pinned commit through one engine-owned action that upgrade keeps current."""
+
+    TEMPLATES = [".github/workflows/ci.yml", ".github/workflows/concordia-gates.yml",
+                 ".github/workflows/concordia-resume.yml", ".github/actions/concordia-engine/action.yml"]
+
+    def steps(self, rel):
+        import yaml
+        doc = yaml.safe_load((ENGINE / "repo-template" / rel).read_text())
+        if "runs" in doc:
+            return doc["runs"]["steps"]
+        return [st for job in doc["jobs"].values() for st in job["steps"]]
+
+    def test_no_expression_inside_a_shell_and_every_action_pinned(self):
+        for rel in self.TEMPLATES:
+            text = (ENGINE / "repo-template" / rel).read_text()
+            self.assertNotIn("git clone", text, rel)
+            self.assertNotIn("OWNER/", text, rel)
+            self.assertNotIn("id-token", text, rel)
+            for st in self.steps(rel):
+                self.assertNotIn("${{", st.get("run", ""), (rel, st.get("name")))
+                uses = st.get("uses", "")
+                if uses:
+                    self.assertRegex(uses, r"^(\./\.github/actions/concordia-engine|[\w.-]+/[\w.-]+@[0-9a-f]{40})$", (rel, uses))
+                if uses.startswith("actions/checkout@"):
+                    self.assertIs(st["with"]["persist-credentials"], False, (rel, st.get("name")))
+
+    def test_gates_read_the_approvers_from_the_default_branch(self):
+        steps = self.steps(".github/workflows/concordia-gates.yml")
+        base = next(st for st in steps if st.get("with", {}).get("path") == ".concordia-base")
+        self.assertEqual(base["with"]["ref"], "${{ github.event.repository.default_branch }}")
+        self.assertEqual(base["with"]["sparse-checkout"], "docs/concordia/baseline/approvers")
+        verify = next(st for st in steps if st.get("name") == "Verify the reviewer may decide gates")
+        self.assertIn(".concordia-base/docs/concordia/baseline/approvers", verify["run"])
+        # the branch is checked before anything is checked out or run
+        self.assertIn("track-[0-9]+", steps[0]["run"])
+
+    def test_agents_cannot_write_the_approvers_or_the_engine_action(self):
+        for rel in ("docs/concordia/baseline/approvers", ".github/actions/concordia-engine/action.yml", ".github/CODEOWNERS"):
+            d = ce.guard_path(self.repo, {"tool_name": "Write", "tool_input": {"file_path": str(self.root / rel)},
+                                          "agent_type": "concordia:architect"})
+            self.assertIsNotNone(d, rel)
+
+    def test_init_pins_the_engine_commit_and_records_its_files(self):
+        act = (self.root / ".github/actions/concordia-engine/action.yml").read_text()
+        sha = self.engine.commit()
+        self.assertIn(f'ENGINE_SHA: "{sha or ce.UNPINNED_ENGINE}"', act)
+        self.assertIn(f'ENGINE_VERSION: "{self.engine.version}"', act)
+        self.assertNotIn("{{engine_", act)
+        lock = self.repo.lock
+        self.assertEqual(lock["engine_commit"], sha)
+        self.assertEqual(sorted(lock["files"]), sorted(ce.ENGINE_FILES))
+        line = next(c for c in ce.doctor(self.repo, quick=True)["checks"] if c["check"] == "CI installs the engine at a pinned commit")
+        # yellow while the engine's version is bumped but not yet committed: CI would refuse that commit
+        self.assertIn(line["result"], ("green", "yellow") if sha else ("red",), line)
+
+    def test_upgrade_replaces_engine_files_you_did_not_change_and_keeps_the_rest(self):
+        gates, ci, action = (self.root / r for r in (".github/workflows/concordia-gates.yml", ".github/workflows/ci.yml",
+                                                       ".github/actions/concordia-engine/action.yml"))
+        lock = self.repo.lock
+        gates.write_text("an earlier engine's gates workflow\n")       # unchanged since that engine wrote it
+        lock["files"][".github/workflows/concordia-gates.yml"] = ce.sha256_text(gates.read_text())
+        ci.write_text(ci.read_text() + "      - run: make extra\n")    # the owner's own step
+        action.unlink()
+        lock["engine_version"] = "0.1.8"
+        ce.write_json(self.repo.docs / "engine.lock", lock)
+        plan = ce.cmd_upgrade(self.repo, dry_run=True)["engine_files"]
+        self.assertEqual(plan, {"write": [".github/actions/concordia-engine/action.yml"],
+                                "rewrite": [".github/workflows/concordia-gates.yml"], "keep": [".github/workflows/ci.yml"]})
+        self.assertEqual(gates.read_text(), "an earlier engine's gates workflow\n")   # a dry run writes nothing
+        ce.cmd_upgrade(self.repo, dry_run=False)
+        self.assertEqual(gates.read_text(), ce.engine_file(self.engine, ".github/workflows/concordia-gates.yml"))
+        self.assertTrue(action.exists())
+        self.assertIn("make extra", ci.read_text())
+        lock = self.repo.lock
+        self.assertEqual(lock["engine_version"], self.engine.version)
+        self.assertNotIn(".github/workflows/ci.yml", lock["files"])          # an edited file is no longer the engine's
+        # an engine file the engine wrote before engine.lock recorded hashes is recognised by its known hash
+        self.assertTrue(all(len(h) == 64 for hs in ce.EARLIER_ENGINE_FILES.values() for h in hs))
+
+    def test_doctor_warns_about_a_workflow_that_clones_the_engine_by_tag(self):
+        wf = self.root / ".github/workflows/old.yml"
+        wf.write_text('steps:\n  - run: git clone --depth 1 --branch "v${VERSION}" "$REPO" .concordia-engine\n')
+        self.assertEqual(ce.engine_installed_by_tag(self.repo), [".github/workflows/old.yml"])
+        line = next(c for c in ce.doctor(self.repo, quick=True)["checks"]
+                    if c["check"] == "Workflows install the engine through the pinned action")
+        self.assertEqual(line["result"], "yellow")
+        self.assertIn("old.yml", line["detail"])
+
+    def test_an_unpinned_engine_fails_closed(self):
+        orig = ce.Engine.commit
+        ce.Engine.commit = lambda self: None
+        try:
+            text = ce.engine_file(self.engine, ".github/actions/concordia-engine/action.yml")
+        finally:
+            ce.Engine.commit = orig
+        self.assertIn(f'ENGINE_SHA: "{ce.UNPINNED_ENGINE}"', text)
+        self.assertIn('[ "$ENGINE_SHA" != "0000000000000000000000000000000000000000" ]', text)
+
+
 class TestDoctorHost(RepoCase):
     """Doctor lines added after the first live run."""
 

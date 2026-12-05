@@ -1,0 +1,46 @@
+# Engine-owned: `concordia init` writes this file and `concordia upgrade` rewrites it, so do not edit it. An edited
+# copy is kept and reported, never overwritten. It installs the engine at one commit, so CI runs exactly the code
+# that commit names (bin/ and hooks/ included), and fails when the repository variable or the pin is missing.
+name: concordia-engine
+description: Install the Concordia engine at its pinned commit, and optionally Claude Code at its pinned version.
+inputs:
+  engine-repo:
+    description: Git URL of the engine; pass the repository variable CONCORDIA_ENGINE_REPO.
+    required: true
+  claude-code:
+    description: Also install Claude Code ("true" for the headless lead).
+    default: "false"
+runs:
+  using: composite
+  steps:
+    - name: Install the pinned engine
+      shell: bash
+      env:
+        ENGINE_REPO: ${{ inputs.engine-repo }}
+        ENGINE_SHA: "{{engine_sha}}"          # concordia v{{engine_version}}
+        ENGINE_VERSION: "{{engine_version}}"
+        WITH_CLAUDE_CODE: ${{ inputs.claude-code }}
+        CLAUDE_CODE_VERSION: "2.1.332"
+        PYYAML_VERSION: "6.0.4"
+      run: |
+        set -euo pipefail
+        [ -n "$ENGINE_REPO" ] || { echo "::error::Set the repository variable CONCORDIA_ENGINE_REPO to the engine's git URL."; exit 1; }
+        [[ "$ENGINE_SHA" =~ ^[0-9a-f]{40}$ ]] && [ "$ENGINE_SHA" != "0000000000000000000000000000000000000000" ] \
+          || { echo "::error::No engine commit is pinned. Run concordia upgrade from a git checkout of the engine."; exit 1; }
+        LOCKED=$(python3 -c "import json;print(json.load(open('docs/concordia/engine.lock'))['engine_version'])")
+        [ "$LOCKED" = "$ENGINE_VERSION" ] \
+          || { echo "::error::engine.lock pins $LOCKED but this action installs $ENGINE_VERSION. Run concordia upgrade."; exit 1; }
+        rm -rf .concordia-engine
+        git init -q .concordia-engine
+        git -C .concordia-engine fetch -q --depth 1 "$ENGINE_REPO" "$ENGINE_SHA"
+        git -C .concordia-engine checkout -q --detach FETCH_HEAD
+        [ "$(git -C .concordia-engine rev-parse HEAD)" = "$ENGINE_SHA" ] \
+          || { echo "::error::The fetched engine is not commit $ENGINE_SHA."; exit 1; }
+        grep -qx "engine_version: $ENGINE_VERSION" .concordia-engine/engine.yaml \
+          || { echo "::error::Engine commit $ENGINE_SHA is not version $ENGINE_VERSION."; exit 1; }
+        python3 -m pip install --quiet "pyyaml==$PYYAML_VERSION"
+        echo "$PWD/.concordia-engine/bin" >> "$GITHUB_PATH"
+        echo "CLAUDE_PLUGIN_ROOT=$PWD/.concordia-engine" >> "$GITHUB_ENV"
+        if [ "$WITH_CLAUDE_CODE" = "true" ]; then
+          npm install -g "@anthropic-ai/claude-code@$CLAUDE_CODE_VERSION"
+        fi

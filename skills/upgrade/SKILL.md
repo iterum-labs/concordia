@@ -14,6 +14,7 @@ Run `concordia upgrade --dry-run` and show the owner:
 - **Schema changes**: headings or tables added to templates; which existing artifacts would fail the new check and what the migration does to them (adds the section as empty with a `migrated:` marker; never invents content).
 - **Hook changes**: new or changed guards, in one line each.
 - **Settings fragment changes**: deny/ask rules added or removed.
+- **Engine files** (`engine_files` in the dry run): which engine-owned workflows and the engine action it will `write` or `rewrite`, and which it will `keep` because the owner changed them. A kept file still carries the old engine's install; the owner applies the engine's version by hand.
 
 ## Refuse when
 - Any item has a `gate.requested` without a `gate.decided`: an upgrade must not change the packet or the gate set under a pending decision. Show the items (`concordia status --waiting`) and stop; the owner decides the gates first.
@@ -22,7 +23,7 @@ Run `concordia upgrade --dry-run` and show the owner:
 ## Migrate
 With the owner's explicit go-ahead in this conversation (the dry run is not consent):
 1. `concordia upgrade --to <version>`: migrates artifacts and baseline templates, merges the settings fragment (reporting conflicts rather than overwriting a rule the owner changed), rewrites `engine.lock`.
-2. Commit **only** the upgrade in its own commit: `chore(concordia): upgrade engine <from> → <to>`; never mix it with item work.
+2. Commit **only** the upgrade in its own commit: `chore(concordia): upgrade engine <from> → <to>`: the lock, the ledgers, and each engine file the upgrade wrote. Never mix it with item work. Pushing changed workflow files over HTTPS needs the `workflow` scope; `doctor` says so.
 3. Run `concordia doctor` and report. A new red line introduced by the upgrade is expected sometimes (a new required capability); say what resolves it.
 
 ## Items in flight

@@ -48,7 +48,7 @@ The engine is a Claude Code plugin named `concordia`, installed once at user sco
 | `bin/concordia` | One CLI used by hooks, skills and CI: `init`, `doctor`, `start`, `status`, `report`, `ledger append \| derive \| verify \| request \| gate`, `cap run <command>`, `profile get \| check \| eval \| next`, `artifact check`, packet evidence, `trace matrix`, `cost`, `upgrade`, and `hook <guard>` (the eight guards are subcommands; the files in `hooks/` are thin wrappers) | Python 3 with PyYAML as the only dependency; one module (`bin/concordia_engine.py`) so every guard is a unit-testable function; the only code in the engine |
 | `repo-template/` | What `/concordia:init` writes into a repo: `.claude/settings.json` fragment, `docs/concordia/` skeleton, `CLAUDE.md` stub, `capabilities.yaml` with fail-closed stubs, the ci, gates and resume workflows, the approvers file, `project.yaml` (owner settings), `CODEOWNERS` lines | Idempotent; `doctor` later diffs the repo against it |
 
-The engine as delivered in v0.1.8 (120 files):
+The engine as delivered in v0.1.9 (121 files):
 
 ```text
 concordia/                                  # the plugin; nothing in it names a stack
@@ -70,7 +70,7 @@ concordia/                                  # the plugin; nothing in it names a 
 └── tests/             test_engine.py, test_dryrun.py, fixtures/   # 85 tests that build real git repos in temp dirs
 ```
 
-**Versioning and pinning.** The plugin carries a semantic version. `/concordia:init` writes `docs/concordia/engine.lock` with the version and a checksum of the profiles and templates. `doctor` fails on a mismatch, and `/concordia:upgrade` migrates artifacts and rewrites the lock in a commit of its own, so a work item in flight is never silently moved to a different set of gates.
+**Versioning and pinning.** The plugin carries a semantic version. `/concordia:init` writes `docs/concordia/engine.lock` with the version, a checksum of the profiles and templates, the engine's git commit, and the hash of each engine-owned file it wrote. CI installs the engine at that commit through the engine-owned action `.github/actions/concordia-engine`. `doctor` fails on a mismatch, and `/concordia:upgrade` migrates artifacts, rewrites every engine-owned file you have not changed (an edited one is kept and reported), and rewrites the lock in a commit of its own, so a work item in flight is never silently moved to a different set of gates.
 
 **Model routing.** Profiles name a *tier* per stage (`judgment`, `execution`, `cheap`), and `engine.yaml` maps tiers to models (`opus` / `sonnet` / `haiku`, or `fable` where available). The lead passes the resolved model when it spawns an agent, so changing the cost profile of the whole pipeline is a one-line edit, and the planner can mark a single task `tier: judgment` without touching any agent file.
 
@@ -85,14 +85,15 @@ What a repository holds after `/concordia:init`, before any item has run:
 ```text
 <repo>/
 ├── .claude/settings.json                   # the deny / ask / allow rules the engine requires; doctor audits them
-├── .github/CODEOWNERS                      # .claude/**, docs/concordia/baseline/**, workflows → your review
-├── .github/workflows/ci.yml                # test, lint, audit through concordia cap run; ledger verify
+├── .github/CODEOWNERS                      # .claude/**, docs/concordia/baseline/**, workflows, actions → your review
+├── .github/actions/concordia-engine/       # engine-owned: installs the engine at its pinned commit
+├── .github/workflows/ci.yml                # test, lint, audit through concordia cap run; ledger verify (yours after init)
 ├── .github/workflows/concordia-gates.yml   # PR review → gate.decided (surface: github) → dispatch resume
 ├── .github/workflows/concordia-resume.yml  # claude -p lead in dontAsk; executes action.requested under gates
 ├── CLAUDE.md                               # the engine's snippet: the rules every edit follows
 └── docs/concordia/
     ├── README.md
-    ├── engine.lock                         # pinned version + checksum of profiles and templates
+    ├── engine.lock                         # pinned version, commit, checksum, hashes of engine-owned files
     ├── project.yaml                        # owner settings: github.protection required | solo; agents cannot write it
     ├── readiness.json · readiness.md       # written by doctor; never by hand
     ├── baseline/                           # charter · architecture · security · conventions · quality-bar
@@ -365,9 +366,9 @@ Every `GATE-<name>.md` has the same seven blocks in the same order, validated by
 
 **Terminal.** `/concordia:gate approve FEAT-12 design "use alternative B for token storage"` is a user-only skill. Its shell expansion appends the event with `surface: terminal` and the session id; the lead then resumes. Agents cannot invoke the skill and `ledger-guard` denies any `gate.decided` append from a tool call.
 
-**GitHub.** `/concordia:start` opens a **draft PR per work item** on its first commit (the `00-ask.md` and `10-frame.md` files), so a PR exists before any code. Each `gate.requested` posts the packet as a PR comment and applies the label `gate:<name>`. You approve by submitting a PR review whose body begins with `/concordia:gate approve <name>` "\<note>" (or reject with `request changes` and the same syntax). A workflow on `pull_request_review` verifies the reviewer is listed in docs/concordia/baseline/approvers, appends the identical event with `surface: github` and the review id, commits it to the branch, and dispatches the resume workflow. The packet comment and the ledger event are what you would see in the terminal, word for word.
+**GitHub.** `/concordia:start` opens a **draft PR per work item** on its first commit (the `00-ask.md` and `10-frame.md` files), so a PR exists before any code. Each `gate.requested` posts the packet as a PR comment and applies the label `gate:<name>`. You approve by submitting a PR review whose body begins with `/concordia:gate approve <name>` "\<note>" (or reject with `request changes` and the same syntax). A workflow on `pull_request_review` verifies the reviewer is listed in docs/concordia/baseline/approvers as it stands on the **default branch** (an edit to the list on an item branch decides nothing), appends the identical event with `surface: github` and the review id, commits it to the branch, and dispatches the resume workflow. The packet comment and the ledger event are what you would see in the terminal, word for word.
 
-**Headless resume.** `concordia-resume.yml` runs `claude -p --agent concordia:lead "/concordia:resume <ID>"` in `dontAsk` mode with the repo's allow rules. In that mode the lead cannot push, merge or deploy; it emits `action.requested` events and exits. The workflow reads them and performs `push`, `merge` (only if the merge gate is approved and checks are green), `deploy-staging` and `deploy-prod` (only on the deploy gate) with its own credentials, then appends `action.executed`. The agent never holds those credentials in any mode: in the terminal, `git push` is an `ask` rule you confirm, and production deploy is `ci_only`. CI runs the engine from the pinned plugin directory (--plugin-dir) and is the only context in which a privileged event may be appended: --privileged is honoured only under CONCORDIA\_CI=1.
+**Headless resume.** `concordia-resume.yml` runs `claude -p --agent concordia:lead "/concordia:resume <ID>"` in `dontAsk` mode with the repo's allow rules. In that mode the lead cannot push, merge or deploy; it emits `action.requested` events and exits. The workflow reads them and performs `push`, `merge` (only if the merge gate is approved and checks are green), `deploy-staging` and `deploy-prod` (only on the deploy gate) with its own credentials, then appends `action.executed`. The agent never holds those credentials in any mode: in the terminal, `git push` is an `ask` rule you confirm, and production deploy is `ci_only`. CI runs the engine from the pinned plugin directory (--plugin-dir), installed at the commit `engine.lock` records, and is the only context in which a privileged event may be appended: --privileged is honoured only under CONCORDIA\_CI=1. No checkout keeps credentials: each push passes the token for that one command, so neither the headless lead nor the project's capabilities hold it, and event values (branch names, item ids, logins) reach a shell only through `env:`, after a format check.
 
 ### Decision semantics
 
@@ -562,7 +563,7 @@ The engine needs little, and what it needs is checked by `doctor` rather than as
 
 This section is written to be handed to a Claude Code session together with this document. The engine is itself software: build it in its own repository (`concordia-engine`), test-first, in the phases below, one PR per phase with the phase's acceptance criteria as the PR checklist.
 
-**Status at v0.1.8 (25 Nov 2026).** v0.1.4 to v0.1.8 fix what the first live run found (below); v0.1.3 added solo mode (`project.yaml`, see Enforcement); v0.1.2 added `concordia complete` (phase 3's open item); v0.1.1 added the memory adapter (phase 5). **At v0.1.0 (16 Nov 2026)** the engine bundle existed and its 42 tests passed on real git repositories built in temporary directories, including scripted end-to-end dry runs of inception and discovery against the real engine with stub agents; nothing has yet run against live agents. Per phase:
+**Status at v0.1.9 (5 Dec 2026).** v0.1.4 to v0.1.9 fix what the first live run found (below); v0.1.3 added solo mode (`project.yaml`, see Enforcement); v0.1.2 added `concordia complete` (phase 3's open item); v0.1.1 added the memory adapter (phase 5). **At v0.1.0 (16 Nov 2026)** the engine bundle existed and its 42 tests passed on real git repositories built in temporary directories, including scripted end-to-end dry runs of inception and discovery against the real engine with stub agents; nothing has yet run against live agents. Per phase:
 
 | Phase | Delivered | Open |
 | --- | --- | --- |
@@ -603,6 +604,14 @@ It also found three engine bugs: the shell guards counted `2>&1` and a commit tr
 - `artifact-guard` reads a report as the last hand-back in the transcript that was not refused, else `last_assistant_message`, else the last assistant message that calls no tool. A remark made on the way to a tool call is never a report.
 - A report saved to `evidence/` must carry a VERDICT line, as every judge's output contract requires, so text that is not the report is refused instead of saved.
 - The inception dry run delivers every judge's report through `handback-guard`.
+
+**The engine's own workflows (v0.1.9).** INC-1's security architect and design reviewer found two flaws in the workflows `init` writes (the trial's `security.md` T-19 and T-20). First, `concordia-gates.yml` checked the reviewer against `approvers` as checked out from the pull request's branch, so an edit on the item branch plus a review from a second login could record a gate decision, against invariant 1. Second, branch names and item ids were pasted into `run:` as `${{ }}` expressions (script injection with the gates token); the headless lead's checkout kept that token and had `id-token: write`; and the engine was cloned at a mutable tag from `vars.CONCORDIA_ENGINE_REPO` with a placeholder fallback, with nothing authenticating the code that ran. Also, `upgrade` never touched workflows, so no fix could reach a repository already initialised. Since v0.1.9:
+
+- `concordia-gates.yml` reads `approvers` from the default branch, through a second checkout of only that file. `path-guard` protects `approvers`, `CODEOWNERS` and `.github/actions/**` from every agent.
+- Every event value reaches the shell through `env:`, after a check of its format (`<kind>/<ID>`, optionally `/track-<n>`, and `<PREFIX>-<n>`). No checkout keeps credentials, and each push passes the token for that one command. The executor runs the project's capabilities without it, and `id-token: write` is gone.
+- The engine-owned action `.github/actions/concordia-engine` installs the engine by fetching one commit, written as a literal with its version beside it. It fails unless that commit is the one fetched, its `engine.yaml` names the version `engine.lock` pins, and the repository variable is set; the placeholder fallback is gone. It also pins PyYAML and, for the headless lead, Claude Code. `actions/checkout` is pinned by commit.
+- `init` and `upgrade` record the engine's commit and the hash of each engine-owned file in `engine.lock`. `upgrade` rewrites one only while it is unchanged since an engine wrote it, recognising those written before the lock recorded hashes by their known hashes, and reports an edited one. `ci.yml` is updated the same way while you have not changed it; once you have, `doctor` warns while it still clones the engine by tag.
+- `doctor` adds three lines: the action pins a commit for the locked version (red otherwise); the repository variable `CONCORDIA_ENGINE_REPO` is set (yellow otherwise, since nothing local depends on it); and no workflow still clones the engine by tag (yellow).
 
 Five assumptions about the host are listed in the engine README under *Host assumptions still to verify*, each a five-minute check: `SubagentStop` input carries `agent_type`, `agent_id` and `agent_transcript_path`; `claude -p --plugin-dir` loads the engine headlessly and its result carries usage; plugin agents ignore frontmatter `hooks`; transcript lines carry `message.usage` and `message.model`; an agent that lists `mcp__memory__*` tools still loads without the server. Two more were settled by the first live run (above): a judging role in auto mode delivers its report through `SubagentHandback`, not as text; and a skill's shell line runs before the prompt, with named arguments substituted and no `PreToolUse` hook, only when the skill's `allowed-tools` pre-approves the command.
 

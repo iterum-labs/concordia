@@ -129,7 +129,7 @@ gate decision, and in a terminal session every push and merge is a prompt you co
 
 Concordia is pre-release. Its 85 tests pass, including scripted end-to-end runs of inception and discovery in which
 the real engine drives stub agents. The first run with live agents, an inception on v0.1.3, stopped at its first
-stage; v0.1.4 to v0.1.8 fix what it found (see [Host behaviour found in the first live run](#host-behaviour-found-in-the-first-live-run)).
+stage; v0.1.4 to v0.1.9 fix what it found (see [Host behaviour found in the first live run](#host-behaviour-found-in-the-first-live-run)).
 Treat the steps below as a trial.
 
 ```bash
@@ -146,7 +146,8 @@ In the session:
    `/concordia:init --solo`. On a new repository, push the default branch once yourself (`! git push -u origin
    main`): agents never push it, and the first item's pull request needs it as a base. Pushing workflow files over
    HTTPS with `gh` needs the `workflow` scope, which `gh` does not request by default: `gh auth refresh -h github.com
-   -s workflow`. `doctor` checks it.
+   -s workflow`. `doctor` checks it. CI installs the engine from the repository variable `CONCORDIA_ENGINE_REPO`, at
+   the commit `engine.lock` records: `gh variable set CONCORDIA_ENGINE_REPO --body <the engine's git URL>`.
 2. `/concordia:doctor` reports what the repository is ready for. An empty repository allows only `inception`; an
    existing codebase without a baseline allows only `discovery`.
 3. `/concordia:start inception INC-1 "An internal tool for …"` starts the first item.
@@ -176,7 +177,7 @@ The slash commands, the hooks and the agents all work through this CLI.
 | `concordia trace matrix <ID>` | Acceptance criteria to design, tasks, tests, verification and findings, with gaps |
 | `concordia cost [<ID>]` | Tokens by stage, loop and tier, priced from a dated table |
 | `concordia cap run <name>` | Run a capability from `capabilities.yaml`; CI-only capabilities are refused outside CI |
-| `concordia upgrade [--dry-run]` | Move the project to the installed engine version |
+| `concordia upgrade [--dry-run]` | Move the project to the installed engine version: rewrite the lock, and the engine-owned workflows and action you have not changed |
 
 ## The hooks
 
@@ -214,7 +215,7 @@ cannot be requested while one of its required facts (`verify_pass`, `review_clea
 
 ## Host behaviour found in the first live run
 
-These differed from what the engine assumed, and v0.1.4 to v0.1.8 adapt to them.
+These differed from what the engine assumed, and v0.1.4 to v0.1.9 adapt to them.
 
 - **Agent allowlists use scoped names.** A session agent started with `--agent` matches plugin agents in its
   `Agent(...)` allowlist only by their plugin-scoped names. With bare names (`Agent(analyst, …)`) the lead had no
@@ -238,6 +239,12 @@ These differed from what the engine assumed, and v0.1.4 to v0.1.8 adapt to them.
   `SubagentHandback`, and the report is that call's `message`, not the agent's last text. The engine read text only,
   so it saved the design reviewer's opening remark as its review. Since v0.1.8 `handback-guard` writes a judge's
   report as it is handed back, and a report saved to `evidence/` must carry its VERDICT line.
+- **The engine's own workflows could be subverted.** The trial's security review found that the gates workflow read
+  the approvers list from the pull request's branch, that branch names reached shell commands unescaped, and that
+  the engine was cloned at a mutable tag. Since v0.1.9 the approvers come from the default branch, event values
+  reach the shell only through checked environment variables, no checkout keeps the token, and an engine-owned
+  action installs the engine at the commit `engine.lock` records. `concordia upgrade` rewrites the engine's
+  workflows when you have not changed them.
 - **Internal forks stop like subagents.** Claude Code's away summary fires `SubagentStop` with no agent type and no
   transcript on disk. `cost-meter` recorded it as unmetered, and `budget-guard` then crashed on that record and
   refused every agent. Since v0.1.6 `cost-meter` skips such forks, and every reader treats `unknown` as unmetered.
@@ -278,9 +285,9 @@ live run will confirm them.
 
 ## Not yet built
 
-- The GitHub workflows clone the engine from a placeholder URL at a release tag; both are set before the GitHub
-  surface is first used.
-- `upgrade` rewrites the version lock but migrates no artifacts.
+- CI fetches the engine from `CONCORDIA_ENGINE_REPO` without credentials, so the engine repository must be public
+  (or the action given a token) before the GitHub surface is first used.
+- `upgrade` rewrites the lock and the engine-owned workflow files, but migrates no artifacts.
 - Episodic memory does not reach headless CI runs.
 - The agent-teams option and an OpenTelemetry cost comparison are specified in the design and planned.
 

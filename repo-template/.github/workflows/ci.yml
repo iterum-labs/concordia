@@ -1,10 +1,14 @@
 # Concordia CI check. Runs the same three capabilities the agents run, through the same contract.
 # Branch protection must require the "concordia / checks" job before anything merges.
+# This file is yours after init: add the stack's setup here. The engine installs through the engine-owned action
+# .github/actions/concordia-engine, which concordia upgrade keeps at the pinned engine commit.
 name: concordia
 on:
   pull_request:
   push:
     branches: [main, master]
+permissions:
+  contents: read
 concurrency:
   group: concordia-ci-${{ github.ref }}
   cancel-in-progress: true
@@ -16,16 +20,15 @@ jobs:
     env:
       CONCORDIA_CI: "1"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
+        with:
+          persist-credentials: false
       - name: Install the pinned engine
-        run: |
-          set -euo pipefail
-          VERSION=$(python3 -c "import json;print(json.load(open('docs/concordia/engine.lock'))['engine_version'])")
-          git clone --depth 1 --branch "v${VERSION}" "${{ vars.CONCORDIA_ENGINE_REPO || 'https://github.com/OWNER/concordia-engine' }}" .concordia-engine
-          python3 -m pip install --quiet pyyaml
-          echo "$PWD/.concordia-engine/bin" >> "$GITHUB_PATH"
-          echo "CLAUDE_PLUGIN_ROOT=$PWD/.concordia-engine" >> "$GITHUB_ENV"
-      # Stack-specific setup belongs here (setup-node, setup-python, caches) and nowhere else.
+        uses: ./.github/actions/concordia-engine
+        with:
+          engine-repo: ${{ vars.CONCORDIA_ENGINE_REPO }}
+      # Stack-specific setup belongs here (setup-node, setup-python, caches) and nowhere else. Pin every action by
+      # its full commit SHA, with the version in a comment, as above.
       - name: test
         run: concordia cap run test
       - name: lint
