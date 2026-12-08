@@ -42,8 +42,12 @@
       "Bash(git commit *)",
       "Bash(git checkout -b *)",
       "Bash(git worktree *)",
+      "Bash(git merge *)",
       "mcp__memory__recall",
       "mcp__memory__search"
     ]
+  },
+  "worktree": {
+    "baseRef": "head"
   }
 }

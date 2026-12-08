@@ -127,7 +127,7 @@ gate decision, and in a terminal session every push and merge is a prompt you co
 
 ## Install and first run
 
-Concordia is pre-release. Its 85 tests pass, including scripted end-to-end runs of inception and discovery in which
+Concordia is pre-release. Its 105 tests pass, including scripted end-to-end runs of inception and discovery in which
 the real engine drives stub agents. The first run with live agents, an inception on v0.1.3, stopped at its first
 stage; v0.1.4 to v0.1.9 fix what it found (see [Host behaviour found in the first live run](#host-behaviour-found-in-the-first-live-run)).
 Treat the steps below as a trial.
@@ -177,7 +177,7 @@ The slash commands, the hooks and the agents all work through this CLI.
 | `concordia trace matrix <ID>` | Acceptance criteria to design, tasks, tests, verification and findings, with gaps |
 | `concordia cost [<ID>]` | Tokens by stage, loop and tier, priced from a dated table |
 | `concordia cap run <name>` | Run a capability from `capabilities.yaml`; CI-only capabilities are refused outside CI |
-| `concordia upgrade [--dry-run]` | Move the project to the installed engine version: rewrite the lock, and the engine-owned workflows and action you have not changed |
+| `concordia upgrade [--dry-run]` | Move the project to the installed engine version: rewrite the lock and the engine-owned workflows and action you have not changed, and add the engine's settings `.claude/settings.json` lacks |
 
 ## The hooks
 
@@ -186,7 +186,7 @@ The slash commands, the hooks and the agents all work through this CLI.
 | `gate-guard` | Starting an agent | The role belongs to the current stage; the gate before it is approved with a matching packet hash; build stages need a green `doctor`; loop and rejection budgets |
 | `budget-guard` | Starting an agent | Spend so far plus the stage's expected cost stays within the item's budget, else the budget gate. Budgets count input, output and cache writes; cache reads are reported, not budgeted |
 | `git-guard` | Bash | No push to the default branch, no force, no `--no-verify`, no hard reset; the ledger is append-only; no agent records a gate decision; CI-only capabilities refused |
-| `path-guard` | Edit, Write, Read | Protected paths and secrets; the baseline is writable only by the entry kinds; each stage writes only its own outputs; the roles that shape and learn write only under `docs/concordia/`; no agent, the lead included, edits a judge's output; parallel builders stay inside their file sets |
+| `path-guard` | Edit, Write, Read | Protected paths and secrets; the baseline is writable only by the entry kinds; each stage writes only its own outputs; the roles that shape and learn write only under `docs/concordia/`; no agent, the lead included, edits a judge's output; a builder's worktree stays inside the file set of its track; paths are read in the checkout (worktree) that holds them |
 | `handback-guard` | A subagent hands back its report | A judging role's report is written into its section of the review file, the verification file, or `evidence/` before it is delivered; a report that cannot be placed goes back to the role |
 | `artifact-guard` | A subagent stops | A judging role's report, unless `handback-guard` wrote it, is written the same way; then what the role produced passes `artifact check` |
 | `test-guard` | A builder stops | Changed tests, then lint, pass in its working tree, or it is sent back with the failures |
@@ -245,6 +245,13 @@ These differed from what the engine assumed, and v0.1.4 to v0.1.9 adapt to them.
   reach the shell only through checked environment variables, no checkout keeps the token, and an engine-owned
   action installs the engine at the commit `engine.lock` records. `concordia upgrade` rewrites the engine's
   workflows when you have not changed them.
+- **A subagent's worktree lives under `.claude/` and starts from the default branch.** Claude Code puts it at
+  `.claude/worktrees/agent-<id>` and branches it from the remote's default branch unless `worktree.baseRef` is
+  `"head"`. `path-guard` read every path relative to the main checkout, so it refused every write there as
+  `.claude/**`, refused every write in a track's worktree, and protected nothing in a worktree on any other branch;
+  the implementer had nowhere to work. Since v0.1.10 a path is read in the checkout that holds it, a builder's
+  worktree is bound to one track by the first file it writes, `init` and `upgrade` set `worktree.baseRef: "head"`,
+  and capabilities and test guards run in the caller's worktree. The lead merges each implementer's branch.
 - **Internal forks stop like subagents.** Claude Code's away summary fires `SubagentStop` with no agent type and no
   transcript on disk. `cost-meter` recorded it as unmetered, and `budget-guard` then crashed on that record and
   refused every agent. Since v0.1.6 `cost-meter` skips such forks, and every reader treats `unknown` as unmetered.
@@ -310,7 +317,7 @@ docs/design.md               the design: the authority on names, stages, gates a
 ## Tests
 
 ```bash
-python3 -m unittest discover -s tests -v              # 85 tests, about 25 s
+python3 -m unittest discover -s tests -v              # 105 tests, about 30 s
 python3 tests/dryrun.py inception -v                  # one dry run, step by step
 python3 tests/dryrun.py discovery --keep /tmp/disc    # keep the finished repository to inspect
 ```

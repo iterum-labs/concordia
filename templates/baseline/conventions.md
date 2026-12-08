@@ -44,7 +44,7 @@ BAD:  Write clean, readable code | — | review
 
 ## Branching, commits, versioning
 <!-- The engine's defaults are listed; change them here only if the repository already uses something else (discovery records the existing scheme). Commit messages must carry the item id — the trace matrix reads it. -->
-- Branch per item: `<kind>/<ID>`; tracks: `<kind>/<ID>/track-<n>`
+- Branch per item: `<kind>/<ID>`; a builder's worktree is on a branch Claude Code names, merged into the item branch by the lead
 - Commit: `<type>(<ID>): <summary>` with `Task: T-n` in the body
 - Version rule: semver; bump decided by …
 - Changelog format: Keep a Changelog

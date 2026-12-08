@@ -28,12 +28,13 @@ names, no task depending on later code, no task over a day, judgment tier only f
 ## Tracks
 <!--
 Globs in backticks, comma-separated; sets must be disjoint (checked). One track is fine; a track with one task is
-not a track. Each track gets its own worktree and branch; the path-guard reads this table.
-GOOD: 1 | `src/auth/**`, `tests/auth/**` | T-1, T-2, T-4 | feature/FEAT-12/track-1
+not a track. Each track's implementer works in a worktree of its own; path-guard binds that worktree to the track
+whose file set holds the first file written there, and keeps it inside that set.
+GOOD: 1 | `src/auth/**`, `tests/auth/**` | T-1, T-2, T-4
 -->
-| Track | File set (globs) | Tasks | Worktree branch |
-| --- | --- | --- | --- |
-| 1 | | T-1, T-2 | {{kind}}/{{ID}}/track-1 |
+| Track | File set (globs) | Tasks |
+| --- | --- | --- |
+| 1 | | T-1, T-2 |
 
 ## Tasks
 <!--

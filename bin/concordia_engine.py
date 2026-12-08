@@ -35,7 +35,7 @@ except ImportError:  # pragma: no cover
     sys.stderr.write("concordia: PyYAML is required (pip install pyyaml)\n")
     sys.exit(1)
 
-ENGINE_VERSION = "0.1.9"
+ENGINE_VERSION = "0.1.10"
 STAGES = ["frame", "design", "plan", "build", "verify", "review", "release", "learn"]
 KINDS = ["feature", "bugfix", "refactor", "spike", "hotfix", "chore", "inception", "discovery"]
 PREFIX = {"feature": "FEAT", "bugfix": "BUG", "refactor": "REF", "spike": "SPK", "hotfix": "HOT",
@@ -163,6 +163,44 @@ def norm(path: Path | str, root: Path) -> str:
         return p.resolve().relative_to(root.resolve()).as_posix()
     except ValueError:
         return p.resolve().as_posix()
+
+
+def linked_worktree(repo: "Repo", path: Path | str) -> Path | None:
+    """The top level of the linked worktree of this repository that holds `path`; None for the main checkout, for a
+    path in no git checkout and for a checkout of another repository."""
+    common = repo.common_dir
+    if common is None:
+        return None
+    p = Path(path)
+    p = (p if p.is_absolute() else repo.root / p).resolve()
+    d = p if p.is_dir() else p.parent
+    while not d.exists() and d != d.parent:
+        d = d.parent
+    out = git(d, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir").splitlines()
+    if len(out) != 2:
+        return None
+    top = Path(out[0]).resolve()
+    if top == repo.root.resolve() or Path(out[1]).resolve() != common:
+        return None
+    return top
+
+
+def checkout_rel(repo: "Repo", path: Path | str) -> tuple[str, Path | None]:
+    """A path as the guards read it, relative to the checkout that holds it, and that checkout when it is a builder's
+    own worktree. A linked worktree of this repository is a checkout of its own where Claude Code puts a subagent's
+    (`.claude/worktrees/<name>`) and anywhere outside the main checkout. One nested anywhere else in the main checkout
+    is only a directory of it, so an agent cannot make a protected directory writable by adding a worktree there."""
+    wt = linked_worktree(repo, path)
+    if wt is not None:
+        main = repo.root.resolve()
+        if not wt.is_relative_to(main) or wt.parent == main / ".claude" / "worktrees":
+            return norm(path, wt), wt
+    return norm(path, repo.root), None
+
+
+def checkout_root(repo: "Repo", cwd: Path | str | None) -> Path:
+    """The checkout a command runs in: the linked worktree of this repository that holds `cwd`, else the main one."""
+    return (linked_worktree(repo, cwd) if cwd else None) or repo.root
 
 
 def match_any(rel: str, patterns: Iterable[str]) -> bool:
@@ -373,6 +411,14 @@ class Repo:
         self.docs = self.root / "docs" / "concordia"
         self.baseline = self.docs / "baseline"
         self.work = self.docs / "work"
+
+    @property
+    def common_dir(self) -> Path | None:
+        """The repository's shared git directory, which every one of its worktrees names as its common dir."""
+        if not hasattr(self, "_common_dir"):
+            out = git(self.root, "rev-parse", "--path-format=absolute", "--git-common-dir")
+            self._common_dir = Path(out).resolve() if out else None
+        return self._common_dir
 
     # -- config
     @property
@@ -1341,7 +1387,8 @@ def cap_run(repo: Repo, name: str, args: list[str] | None = None, env: dict | No
     full_env = dict(os.environ)
     full_env.update(env or {})
     full = cmd + (" " + " ".join(args) if args else "")
-    return subprocess.run(full, shell=True, cwd=str(cwd or (repo.root / spec.get("cwd", "."))), env=full_env,
+    # `cwd` is the checkout to run in (a builder's worktree, or the main one); the capability's own cwd is inside it
+    return subprocess.run(full, shell=True, cwd=str((cwd or repo.root) / spec.get("cwd", ".")), env=full_env,
                           capture_output=capture, text=True, timeout=int(spec.get("timeout_s", 900)))
 
 
@@ -1383,6 +1430,11 @@ def doctor(repo: Repo, quick: bool = False) -> dict:
     ask = set((settings.get("permissions") or {}).get("ask") or [])
     missing = [r for r in REQUIRED_DENY if r not in deny] + [r for r in REQUIRED_ASK if r not in ask]
     add(".claude/settings.json carries engine deny and ask rules", not missing, "missing: " + ", ".join(missing) if missing else "")
+    base = (settings.get("worktree") or {}).get("baseRef")
+    add("Builders' worktrees start from the item branch", base == "head",
+        "" if base == "head" else f"worktree.baseRef is {json.dumps(base) if base else 'not set'} in .claude/settings.json, so "
+        "Claude Code starts a builder's worktree from the default branch, without the item's work; "
+        + ("set it to \"head\"" if base else "run concordia upgrade"))
     base_files = ["charter.md", "architecture.md", "security.md", "conventions.md", "quality-bar.md", "capabilities.yaml"]
     present = [f for f in base_files if (repo.baseline / f).exists()]
     add("Baseline files present", len(present) == len(base_files), "missing: " + ", ".join(sorted(set(base_files) - set(present))) if len(present) < len(base_files) else "")
@@ -1608,12 +1660,54 @@ def engine_installed_by_tag(repo: Repo) -> list[str]:
                   if re.search(r"git clone[^\n]*concordia-engine", p.read_text(encoding="utf-8", errors="ignore")))
 
 
+def merge_settings(repo: Repo, dry_run: bool = False) -> list[str]:
+    """Merge the engine's repository settings into .claude/settings.json: the rules, env and hooks it lacks, and the
+    worktree base when none is set. Nothing already there is removed or changed. Returns what is (or would be) added."""
+    dst = repo.root / ".claude" / "settings.json"
+    existing = read_json(dst, {}) or {}
+    before = json.dumps(existing, sort_keys=True)
+    frag = read_json(repo.engine.root / "repo-template" / ".claude" / "settings.json", {}) or {}
+    added: list[str] = []
+    perms = existing.setdefault("permissions", {})
+    for key in ("deny", "ask", "allow"):
+        have = perms.get(key) or []
+        for rule in (frag.get("permissions") or {}).get(key) or []:
+            if rule not in have:
+                have.append(rule)
+                added.append(rule)
+        perms[key] = have
+    env = memory_settings_env(repo.engine, {**(frag.get("env") or {}), **(existing.get("env") or {})})
+    if env:
+        added += [f"env.{k}" for k, v in env.items() if (existing.get("env") or {}).get(k) != v]
+        existing["env"] = env
+    hooks = existing.setdefault("hooks", {})
+    for ev, entries in (frag.get("hooks") or {}).items():
+        hooks.setdefault(ev, [])
+        for e in entries:
+            if e not in hooks[ev]:
+                hooks[ev].append(e)
+                added.append(f"hooks.{ev}")
+    # builders' worktrees branch from the item branch (Claude Code's default is the remote's default branch); an
+    # owner's own value is kept, and doctor reports it
+    for key, value in (frag.get("worktree") or {}).items():
+        wt = existing.setdefault("worktree", {})
+        if key not in wt:
+            wt[key] = value
+            added.append(f"worktree.{key}")
+    if not dry_run and (json.dumps(existing, sort_keys=True) != before or not dst.exists()):
+        write_json(dst, existing)
+    return added
+
+
 def cmd_upgrade(repo: Repo, dry_run: bool) -> dict:
     lock = repo.lock
     plan = engine_files_plan(repo)
     diff = {"from": lock.get("engine_version"), "to": repo.engine.version, "checksum_changed": lock.get("checksum") != repo.engine.checksum(),
-            "pending_gates": [i for i in repo.items() if derive(repo, i).get("pending_gate")],
-            "engine_commit": repo.engine.commit(), "engine_files": {k: v for k, v in plan.items() if v and k != "same"}}
+            # an open escalation does not block: its packet is ESCALATION.md, which no upgrade changes, and an engine
+            # defect is answered by upgrading first
+            "pending_gates": [i for i in repo.items() if (derive(repo, i).get("pending_gate") or {}).get("gate") not in (None, ESCALATION_GATE)],
+            "engine_commit": repo.engine.commit(), "engine_files": {k: v for k, v in plan.items() if v and k != "same"},
+            "settings": merge_settings(repo, dry_run=True)}
     if diff["engine_commit"]:
         # the commit CI will install; anything but the release tag is worth a second look before it is pinned
         diff["engine_commit_tag"] = git(repo.engine.root, "describe", "--exact-match", "--tags", diff["engine_commit"]) or None
@@ -1625,6 +1719,7 @@ def cmd_upgrade(repo: Repo, dry_run: bool) -> dict:
         dst = repo.root / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
         dst.write_text(engine_file(repo.engine, rel), encoding="utf-8")
+    merge_settings(repo)
     write_json(repo.docs / "engine.lock", engine_lock(repo))
     for i in repo.items():
         ledger_append(repo, i, "engine.upgraded", {"from": diff["from"], "to": diff["to"]})
@@ -1642,25 +1737,7 @@ def cmd_init(repo: Repo, force_settings: bool = False, solo: bool = False) -> li
         rel = p.relative_to(src)
         dst = repo.root / rel
         if rel.as_posix() == ".claude/settings.json":
-            existing = read_json(dst, {}) or {}
-            frag = read_json(p, {}) or {}
-            perms = existing.setdefault("permissions", {})
-            for key in ("deny", "ask", "allow"):
-                have = perms.get(key) or []
-                for rule in (frag.get("permissions") or {}).get(key) or []:
-                    if rule not in have:
-                        have.append(rule)
-                perms[key] = have
-            env = memory_settings_env(repo.engine, {**(frag.get("env") or {}), **(existing.get("env") or {})})
-            if env:
-                existing["env"] = env
-            hooks = existing.setdefault("hooks", {})
-            for ev, entries in (frag.get("hooks") or {}).items():
-                hooks.setdefault(ev, [])
-                for e in entries:
-                    if e not in hooks[ev]:
-                        hooks[ev].append(e)
-            write_json(dst, existing)
+            merge_settings(repo)
             merged.append(rel.as_posix())
             continue
         if rel.name == "CLAUDE.md":
@@ -2714,7 +2791,8 @@ def guard_bash(repo: Repo, hook: dict) -> dict | None:
     # git safety
     if pushes_force(cmd):
         return deny("force push is never allowed")
-    if re.search(r"\bgit\s+push\b", low) and pushes_default_branch(cmd, git(repo.root, "rev-parse", "--abbrev-ref", "HEAD")):
+    here = git(Path(hook["cwd"]), "rev-parse", "--abbrev-ref", "HEAD") if hook.get("cwd") and Path(hook["cwd"]).is_dir() else ""
+    if re.search(r"\bgit\s+push\b", low) and pushes_default_branch(cmd, here or git(repo.root, "rev-parse", "--abbrev-ref", "HEAD")):
         return deny("pushing to the default branch is never allowed; work happens on the item branch and merges through a PR")
     if "--no-verify" in low:
         return deny("--no-verify bypasses hooks; not allowed")
@@ -2759,7 +2837,7 @@ def guard_path(repo: Repo, hook: dict) -> dict | None:
     path = ti.get("file_path") or ti.get("path") or ti.get("notebook_path")
     if not path:
         return None
-    rel = norm(path, repo.root)
+    rel, wt = checkout_rel(repo, path)
     if tool == "Read":
         if match_any(rel, [".env", ".env.*", "**/secrets/**"]) or rel.endswith((".pem", ".key")):
             return deny(f"{rel} may hold secrets and is never read by an agent")
@@ -2797,19 +2875,47 @@ def guard_path(repo: Repo, hook: dict) -> dict | None:
                 pass
             elif re.match(r"\d0-", name):
                 return deny(f"{name} belongs to another stage; the {stage} stage writes {', '.join(outputs)}")
-    # track boundary for worktree builders
-    cwd = hook.get("cwd")
-    if cwd and stage == "build":
-        branch = git(Path(cwd), "rev-parse", "--abbrev-ref", "HEAD")
-        m = re.search(r"/track-(\d+)$", branch or "")
-        if m:
-            plan = repo.artifact(item, "30-plan.md")
-            for r in rows(table_under(plan, "Tracks")):
-                if col(r, "track") == m.group(1):
-                    globs = [g.strip("` ") for g in col(r, "file set").split(",") if g.strip()]
-                    globs += [f"docs/concordia/work/{item}/40-build.md"]
-                    if not match_any(rel, globs):
-                        return deny(f"{rel} is outside track {m.group(1)}'s file set ({', '.join(globs)}); stop and report a plan defect")
+    if wt is not None and stage == "build":
+        problem = track_boundary(repo, item, wt, rel)
+        if problem:
+            return deny(problem)
+    return None
+
+
+def plan_tracks(repo: Repo, item: str) -> dict[str, list[str]]:
+    """The plan's tracks: number → file-set globs."""
+    plan = repo.artifact(item, "30-plan.md")
+    return {col(r, "track"): [g.strip("` ") for g in col(r, "file set").split(",") if g.strip()]
+            for r in rows(table_under(plan, "Tracks")) if col(r, "track")}
+
+
+def track_boundary(repo: Repo, item: str, wt: Path, rel: str) -> str | None:
+    """A builder's own worktree belongs to one track: the one whose file set holds the first file written there (the
+    build log is every track's). From then on every write there stays in that set. The binding is kept in the
+    engine's scratch directory, so a resumed builder in the same worktree is held to the same track."""
+    tracks = plan_tracks(repo, item)
+    shared = f"docs/concordia/work/{item}/40-build.md"
+    if not tracks or rel == shared:
+        return None
+    store = cache_dir(repo) / "tracks.json"
+    bound = read_json(store, {}) or {}
+    key = f"{item} {wt}"
+    track = bound.get(key)
+    if track is None:
+        hits = [t for t, globs in tracks.items() if match_any(rel, globs)]
+        if len(hits) == 1:
+            bound[key] = hits[0]
+            write_json(store, bound)
+            return None
+        where = "no track's file set" if not hits else f"the file sets of tracks {', '.join(hits)}"
+        return f"{rel} is in {where}; a builder writes only its own track's files. Stop and report a plan defect"
+    globs = tracks.get(track)
+    if globs is None:
+        return f"this worktree was track {track}'s, which the plan no longer has; stop and report a plan defect"
+    if not match_any(rel, globs):
+        return (f"{rel} is outside track {track}'s file set ({', '.join(globs + [shared])}). This worktree belongs to track "
+                f"{track}: stop and report, so the lead gives that file's task to a builder of its own track, or records a "
+                "plan defect if it belongs to none")
     return None
 
 
@@ -3065,7 +3171,9 @@ def stop_artifacts(repo: Repo, hook: dict) -> list[str]:
         if problems:
             return problems
     problems = []
-    for o, p in stage_outputs(repo, item, s):
+    # a builder in a worktree of its own wrote its outputs there; the lead merges them into the item branch later
+    root = None if role in JUDGING_ROLES else linked_worktree(repo, hook.get("cwd") or repo.root)
+    for o, p in stage_outputs(repo, item, s, root):
         if len(roles) > 1 and (not p.exists() or untouched_template(repo, p)):
             continue  # another agent of this stage writes it; stage_exit_check is the backstop
         for pr in artifact_check(repo, p, item):
@@ -3075,10 +3183,11 @@ def stop_artifacts(repo: Repo, hook: dict) -> list[str]:
     return problems
 
 
-def stage_outputs(repo: Repo, item: str, stage: dict) -> list[tuple[str, Path]]:
+def stage_outputs(repo: Repo, item: str, stage: dict, root: Path | None = None) -> list[tuple[str, Path]]:
     outputs = stage.get("output") or []
     outputs = [outputs] if isinstance(outputs, str) else outputs
-    return [(o, repo.docs / o if o.startswith("baseline/") else repo.item_dir(item) / o) for o in outputs if "*" not in o]
+    docs = root / "docs" / "concordia" if root else repo.docs
+    return [(o, docs / o if o.startswith("baseline/") else docs / "work" / item / o) for o in outputs if "*" not in o]
 
 
 def untouched_template(repo: Repo, path: Path) -> bool:
@@ -3120,7 +3229,7 @@ def stop_tests(repo: Repo, hook: dict) -> list[str]:
     role = role_of(hook.get("agent_type"))
     if role not in ("implementer", "scaffolder", "test-engineer"):
         return []
-    cwd = Path(hook.get("cwd") or repo.root)
+    cwd = checkout_root(repo, hook.get("cwd"))
     cmds = repo.capabilities.get("commands") or {}
     counter = cache_dir(repo) / "stop-counter.json"
     counts = read_json(counter, {}) or {}
@@ -3155,13 +3264,14 @@ def task_done(repo: Repo, hook: dict) -> list[str]:
     plan = repo.artifact(item, "30-plan.md")
     test = next((col(r, "acceptance test") for r in rows(table_under(plan, "Tasks")) if col(r, "id") == tid), "")
     cmds = repo.capabilities.get("commands") or {}
+    where = checkout_root(repo, hook.get("cwd"))
     try:
         if test and "test-one" in cmds:
-            cp = cap_run(repo, "test-one", env={"TEST": test}, capture=True)
+            cp = cap_run(repo, "test-one", env={"TEST": test}, cwd=where, capture=True)
         elif "test-changed" in cmds:
-            cp = cap_run(repo, "test-changed", capture=True)
+            cp = cap_run(repo, "test-changed", cwd=where, capture=True)
         else:
-            cp = cap_run(repo, "test", capture=True)
+            cp = cap_run(repo, "test", cwd=where, capture=True)
     except UserError as e:
         return [str(e)]
     if cp.returncode != 0:
@@ -3323,7 +3433,7 @@ def main(argv: list[str] | None = None) -> int:
                 elif x != "--":
                     rest.append(x)
             env = dict(kv.split("=", 1) for kv in env_pairs if "=" in kv)
-            cp = cap_run(repo, a.name, rest, env=env)
+            cp = cap_run(repo, a.name, rest, env=env, cwd=checkout_root(repo, Path.cwd()))
             return cp.returncode
         if a.cmd == "ledger":
             if getattr(a, "item_opt", None):

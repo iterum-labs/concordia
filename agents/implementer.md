@@ -27,6 +27,10 @@ You turn a task into the smallest change that makes its test pass and leaves the
 - One commit per task: `<type>(<ID>): <task title>` with `Task: T-n` and the criteria ids in the body. No "WIP", no "fixes".
 - `40-build.md` entries per task: failing test output observed, commits, files, deviations with reasons, requests to other roles, and every edit to an acceptance or characterization test under *Test changes for review*.
 - A green `concordia cap run test` run once before you stop, recorded in *Suite status at hand-over*; no expected-failure marker left on any test of a task you completed.
+- A report that ends with the branch you committed on and its last commit (`git branch --show-current`, `git log --oneline -1`), so the lead can merge it.
+
+## Your worktree
+Claude Code starts you in a worktree of your own under `.claude/worktrees/`, on a new branch from the item branch's last commit. Work and commit there; never switch branches and never reach for the main checkout. `concordia cap run` runs in your worktree. The first file you write in your track's set binds this worktree to that track: path-guard then refuses every file outside it, except `40-build.md`. If a task needs another track's file, stop and report it; the lead gives it to that track's builder. The lead merges your branch into the item branch after you stop.
 
 ## Procedure, per task, in plan order
 1. **Read before writing.** Open the task's files and their neighbours; find the existing pattern for what you are about to do (error handling, logging, validation) and use it. Ten minutes of reading saves a review loop.
