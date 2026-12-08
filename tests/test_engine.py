@@ -146,10 +146,10 @@ PLAN = """<!-- concordia: kind=plan schema=1 -->
 | **owner override at gate** | |
 
 ## Tracks
-| Track | File set (globs) | Tasks | Worktree branch |
-| --- | --- | --- | --- |
-| 1 | `src/auth/**`, `tests/auth/**` | T-1, T-2 | feature/FEAT-1/track-1 |
-| 2 | `src/mail/**`, `tests/mail/**` | T-3 | feature/FEAT-1/track-2 |
+| Track | File set (globs) | Tasks |
+| --- | --- | --- |
+| 1 | `src/auth/**`, `tests/auth/**` | T-1, T-2 |
+| 2 | `src/mail/**`, `tests/mail/**` | T-3 |
 
 ## Tasks
 | Id | Title | Satisfies | Files | Acceptance test | Tier | Track | Depends on | Size |
@@ -590,18 +590,6 @@ class TestGuards(RepoCase):
         ce.ledger_append(self.repo, "INC-1", "stage.entered", {"stage": "review"})
         self.assertIsNone(write("concordia:security-architect", "docs/concordia/work/INC-1/60-review.md"))   # a non-judging reviewer
         self.assertIsNotNone(write("concordia:lead", "docs/concordia/work/INC-1/60-review.md"))
-
-    def test_track_boundary_in_worktree(self):
-        item = self.start_feature()
-        self.real_caps()
-        self.write(item, "30-plan.md", PLAN)
-        ce.ledger_append(self.repo, item, "stage.entered", {"stage": "build"})
-        run(["git", "add", "-A"], self.root); run(["git", "commit", "-qm", "wip"], self.root)
-        wt = self.tmp / "wt1"
-        run(["git", "worktree", "add", "-q", "-b", "feature/FEAT-1/track-1", str(wt)], self.root)
-        self.assertIsNone(self.path("Edit", "src/auth/link.py", cwd=wt))
-        self.assertIsNotNone(self.path("Edit", "src/mail/tpl.py", cwd=wt))
-        self.assertIsNone(self.path("Edit", f"docs/concordia/work/{item}/40-build.md", cwd=wt))
 
     def test_stop_guards(self):
         item = self.start_feature()
@@ -1589,8 +1577,8 @@ class TestWorkflowHardening(RepoCase):
         self.assertEqual(base["with"]["sparse-checkout"], "docs/concordia/baseline/approvers")
         verify = next(st for st in steps if st.get("name") == "Verify the reviewer may decide gates")
         self.assertIn(".concordia-base/docs/concordia/baseline/approvers", verify["run"])
-        # the branch is checked before anything is checked out or run
-        self.assertIn("track-[0-9]+", steps[0]["run"])
+        # the branch is checked before anything is checked out or run; an item branch is <kind>/<ID>, nothing more
+        self.assertIn('^[a-z]+/[A-Z]+-[0-9]+$', steps[0]["run"])
 
     def test_agents_cannot_write_the_approvers_or_the_engine_action(self):
         for rel in ("docs/concordia/baseline/approvers", ".github/actions/concordia-engine/action.yml", ".github/CODEOWNERS"):
@@ -1653,6 +1641,173 @@ class TestWorkflowHardening(RepoCase):
             ce.Engine.commit = orig
         self.assertIn(f'ENGINE_SHA: "{ce.UNPINNED_ENGINE}"', text)
         self.assertIn('[ "$ENGINE_SHA" != "0000000000000000000000000000000000000000" ]', text)
+
+
+class TestWorktrees(RepoCase):
+    """Builders work in worktrees of their own (v0.1.10). A path is read in the checkout that holds it, so a worktree's
+    files keep their protections and a track's builder stays in its track; capabilities run in the caller's checkout."""
+
+    def commit(self):
+        run(["git", "add", "-A"], self.root); run(["git", "commit", "-qm", "wip", "--allow-empty"], self.root)
+
+    def worktree(self, where, branch=None, base=None):
+        self.commit()
+        cmd = ["git", "worktree", "add", "-q"] + (["-b", branch] if branch else []) + [str(where)] + ([base] if base else [])
+        run(cmd, self.root)
+        return where
+
+    def agent_wt(self, agent_id):
+        """Where Claude Code puts a subagent's worktree (isolation: worktree), on the branch it names."""
+        return self.worktree(self.root / ".claude" / "worktrees" / f"agent-{agent_id}", f"worktree-agent-{agent_id}")
+
+    def write_in(self, wt, rel, tool="Write", agent="concordia:implementer"):
+        h = {"tool_name": tool, "tool_input": {"file_path": str(wt / rel)}, "cwd": str(wt), "agent_type": agent,
+             "agent_id": wt.name}
+        return ce.guard_path(self.repo, h)
+
+    def build(self):
+        item = self.start_feature()
+        self.real_caps()
+        self.write(item, "30-plan.md", PLAN)
+        ce.ledger_append(self.repo, item, "stage.entered", {"stage": "build"})
+        return item
+
+    def test_a_subagent_worktree_under_dot_claude_is_writable_and_keeps_its_protections(self):
+        item = self.build()
+        wt = self.agent_wt("a1")
+        self.assertIsNone(self.write_in(wt, "src/auth/link.py"))
+        for rel in (".github/workflows/ci.yml", ".claude/settings.json", "docs/concordia/baseline/approvers",
+                    f"docs/concordia/work/{item}/ledger.jsonl", f"docs/concordia/work/{item}/00-ask.md"):
+            self.assertIsNotNone(self.write_in(wt, rel), rel)
+        self.assertIn("protected", self.write_in(wt, ".github/workflows/ci.yml")["hookSpecificOutput"]["permissionDecisionReason"])
+        self.assertIsNotNone(self.write_in(wt, ".env", tool="Read"))
+        self.assertIsNone(self.write_in(wt, "src/auth/link.py", tool="Read"))
+
+    def test_a_worktree_outside_the_checkout_keeps_the_protections_on_any_branch(self):
+        """The hole the trial found: a worktree on a branch that is not a track's wrote protected files freely."""
+        item = self.start_feature()
+        ce.ledger_append(self.repo, item, "stage.entered", {"stage": "frame"})
+        wt = self.worktree(self.tmp / "elsewhere", "scratch")
+        self.assertIsNotNone(self.write_in(wt, ".github/workflows/ci.yml"))
+        self.assertIsNotNone(self.write_in(wt, ".github/CODEOWNERS"))
+        self.assertIsNotNone(self.write_in(wt, ".claude/settings.json"))
+        self.assertIsNone(self.write_in(wt, "src/app.py"))
+
+    def test_a_worktree_nested_anywhere_else_in_the_checkout_is_just_a_directory_of_it(self):
+        """A worktree an agent adds at .claude/agents or under the baseline must not turn protected paths writable."""
+        item = self.start_feature()
+        ce.ledger_append(self.repo, item, "stage.entered", {"stage": "frame"})
+        for where in (".claude/agents", ".claude/worktrees/x/.claude/rules", "docs/concordia/baseline/x"):
+            wt = self.worktree(self.root / where, "nested-" + where.replace("/", "-").replace(".", ""))
+            self.assertIsNotNone(self.write_in(wt, "evil.md"), where)
+
+    def test_a_builders_worktree_is_bound_to_one_track(self):
+        item = self.build()
+        wt1, wt2, wt3 = self.agent_wt("a1"), self.agent_wt("a2"), self.agent_wt("a3")
+        self.assertIsNone(self.write_in(wt1, f"docs/concordia/work/{item}/40-build.md"))   # shared, binds nothing
+        self.assertIsNone(self.write_in(wt1, "src/auth/link.py"))                          # binds wt1 to track 1
+        reason = self.write_in(wt1, "src/mail/tpl.py")["hookSpecificOutput"]["permissionDecisionReason"]
+        self.assertIn("track 1", reason)
+        self.assertIsNotNone(self.write_in(wt1, "README.md"))
+        self.assertIsNone(self.write_in(wt1, "tests/auth/test_link.py"))
+        self.assertIsNone(self.write_in(wt2, "src/mail/tpl.py"))                           # binds wt2 to track 2
+        self.assertIsNotNone(self.write_in(wt2, "tests/auth/test_link.py"))
+        self.assertIn("no track", self.write_in(wt3, "README.md")["hookSpecificOutput"]["permissionDecisionReason"])
+        # the binding outlives the agent: a resumed builder in wt1 is still track 1's
+        self.assertIsNotNone(self.write_in(wt1, "src/mail/tpl.py", agent="concordia:test-engineer"))
+        # the main checkout has no track: the lead merges there, and builders without a worktree work there
+        self.assertIsNone(ce.guard_path(self.repo, {"tool_name": "Write", "cwd": str(self.root), "agent_type": "concordia:test-engineer",
+                                                    "tool_input": {"file_path": str(self.root / "src/mail/tpl.py")}}))
+        # outside the build stage there are no tracks
+        ce.ledger_append(self.repo, item, "stage.entered", {"stage": "verify"})
+        self.assertIsNone(self.write_in(wt1, "src/mail/tpl.py"))
+
+    def test_capabilities_run_in_the_callers_checkout(self):
+        self.real_caps()
+        caps = self.repo.capabilities
+        caps["commands"]["where"] = {"cmd": "pwd -P"}
+        caps["commands"]["where-sub"] = {"cmd": "pwd -P", "cwd": "sub"}
+        caps["commands"]["test-changed"] = {"cmd": 'test -f only-in-the-worktree'}
+        import yaml
+        (self.repo.baseline / "capabilities.yaml").write_text(yaml.safe_dump(caps, sort_keys=False))
+        (self.root / "sub").mkdir(); (self.root / "sub" / "keep").write_text("")
+        wt = self.worktree(self.tmp / "wt", "side")
+        (wt / "only-in-the-worktree").write_text("")
+        # the CLI, as an agent in its worktree runs it; CLAUDE_PROJECT_DIR still names the main checkout
+        env = {**os.environ, "CLAUDE_PROJECT_DIR": str(self.root)}
+        out = run([sys.executable, str(ENGINE / "bin" / "concordia_engine.py"), "cap", "run", "where"], wt / "sub", env=env)
+        self.assertEqual(out.stdout.strip(), str(wt.resolve()))
+        out = run([sys.executable, str(ENGINE / "bin" / "concordia_engine.py"), "cap", "run", "where-sub"], wt, env=env)
+        self.assertEqual(out.stdout.strip(), str((wt / "sub").resolve()))
+        out = run([sys.executable, str(ENGINE / "bin" / "concordia_engine.py"), "cap", "run", "where"], self.root, env=env)
+        self.assertEqual(out.stdout.strip(), str(self.root.resolve()))
+        # test-guard runs the builder's tests in the builder's worktree
+        hook = {"agent_type": "concordia:implementer", "agent_id": "a1", "cwd": str(wt / "sub")}
+        self.assertEqual(ce.stop_tests(self.repo, hook), [])
+        self.assertTrue(ce.stop_tests(self.repo, {**hook, "cwd": str(self.root)}))
+
+    def test_a_builders_output_is_checked_in_its_worktree(self):
+        item = self.build()
+        wt = self.agent_wt("a1")
+        build_log = wt / "docs" / "concordia" / "work" / item / "40-build.md"
+        build_log.write_text("# not a build log\n")
+        hook = {"agent_type": "concordia:implementer", "agent_id": "a1", "cwd": str(wt)}
+        self.assertTrue(ce.stop_artifacts(self.repo, hook))
+        self.assertEqual(ce.stop_artifacts(self.repo, {**hook, "cwd": str(self.root)}), [])
+
+    def test_git_guard_reads_the_branch_of_the_callers_checkout(self):
+        run(["git", "checkout", "-q", "-b", "feature/FEAT-1"], self.root)
+        wt = self.worktree(self.tmp / "on-main", base="main")
+        push = lambda cwd: ce.guard_bash(self.repo, {"tool_name": "Bash", "tool_input": {"command": "git push"}, "cwd": str(cwd)})
+        self.assertIsNotNone(push(wt))
+        self.assertIsNone(push(self.root))
+
+    def test_init_and_upgrade_start_builder_worktrees_from_the_item_branch(self):
+        settings = self.root / ".claude" / "settings.json"
+        self.assertEqual(ce.read_json(settings)["worktree"]["baseRef"], "head")
+        line = lambda: next(c for c in ce.doctor(self.repo, quick=True)["checks"]
+                            if c["check"] == "Builders' worktrees start from the item branch")
+        self.assertEqual(line()["result"], "green")
+        s = ce.read_json(settings); del s["worktree"]; s["permissions"]["allow"].remove("Bash(git merge *)")
+        ce.write_json(settings, s)
+        self.assertEqual(line()["result"], "red")
+        diff = ce.cmd_upgrade(self.repo, dry_run=True)
+        self.assertIn("worktree.baseRef", diff["settings"])
+        self.assertIn("Bash(git merge *)", diff["settings"])
+        ce.cmd_upgrade(self.repo, dry_run=False)
+        s = ce.read_json(settings)
+        self.assertEqual(s["worktree"]["baseRef"], "head")
+        self.assertIn("Bash(git merge *)", s["permissions"]["allow"])
+        self.assertEqual(line()["result"], "green")
+        # an owner's own choice is kept, and doctor says why it blocks builds
+        s["worktree"]["baseRef"] = "fresh"; ce.write_json(settings, s)
+        ce.cmd_upgrade(self.repo, dry_run=False)
+        self.assertEqual(ce.read_json(settings)["worktree"]["baseRef"], "fresh")
+        self.assertEqual(line()["result"], "red")
+        self.assertIn("default branch", line()["detail"])
+
+    def test_upgrade_goes_ahead_under_an_open_escalation_but_not_under_a_pending_gate(self):
+        """An engine defect is escalated, and answered by upgrading first; a gate packet must not change under a decision."""
+        item = self.start_feature()
+        self.write(item, "ESCALATION.md", "# escalation\n")
+        ce.ledger_append(self.repo, item, "escalation.raised", {"reason": "engine", "hash": "abc"})
+        self.assertEqual(ce.cmd_upgrade(self.repo, dry_run=True)["pending_gates"], [])
+        ce.cmd_upgrade(self.repo, dry_run=False)
+        ce.ledger_append(self.repo, item, "gate.requested", {"gate": "frame", "packet_hash": "def"})
+        self.assertEqual(ce.cmd_upgrade(self.repo, dry_run=True)["pending_gates"], [item])
+        with self.assertRaises(ce.UserError):
+            ce.cmd_upgrade(self.repo, dry_run=False)
+
+    def test_no_engine_file_names_a_track_branch(self):
+        """`<item branch>/track-<n>` cannot exist beside the item branch in git; nothing may still promise it. The design
+        records the old name once, as the finding that removed it."""
+        hits = []
+        for p in ENGINE.rglob("*"):
+            if p.is_file() and ".git" not in p.parts and "tests" not in p.parts and p.suffix in (".md", ".yaml", ".yml", ".py", ".json") \
+                    and p != ENGINE / "docs" / "design.md":
+                if re.search(r"/track-(<n>|\{n\}|\d|\[)", p.read_text(encoding="utf-8", errors="ignore")):
+                    hits.append(str(p.relative_to(ENGINE)))
+        self.assertEqual(hits, [])
 
 
 class TestDoctorHost(RepoCase):

@@ -29,7 +29,7 @@ Item `$id`.
 | `stage.exited` | Enter the next stage per the profile; after the last stage, `concordia complete <ID>`. |
 
 ## In-flight worktrees
-If implementers were running in worktrees, their branches may hold commits not yet merged into the item branch. List `git worktree list` and `git log <item-branch>..<track-branch>`; merge completed tracks before re-entering build; never discard a track branch.
+Implementers work in worktrees of their own under `.claude/worktrees/`, on branches Claude Code names (`worktree-agent-<id>`). Their branches may hold commits not yet merged into the item branch. List `git worktree list`, and for each builder branch `git log <item-branch>..<branch>`; merge completed work (`git merge --no-edit <branch>`) before re-entering build; never discard a builder's branch.
 
 ## Say what you found
 One short message before continuing: stage, loop count, what was pending, what you reconciled, what happens next. The owner may have been away for a day; this is their orientation.

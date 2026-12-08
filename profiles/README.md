@@ -15,7 +15,7 @@ remediation backlog is made of chores, and a retro's engine-side proposals usual
 schema: 1
 kind: feature                 # file name == kind
 prefix: FEAT                  # item ids are <prefix>-<n>
-branch: "feature/{id}"        # tracks are "{branch}/track-{n}"
+branch: "feature/{id}"        # builders work in worktrees of their own, on branches Claude Code names; the lead merges them here
 summary: one line shown by /concordia:status
 
 size:                         # how the item's size is computed; the owner may override at the frame gate

@@ -27,7 +27,8 @@ The profile is the authority on sequence; the ledger is the authority on state; 
 ## Procedure for a stage
 1. **Check the guard conditions yourself before spawning**, so a denial is never a surprise: the previous gate's `gate.decided` exists and quotes the current packet hash; `doctor` is green if this is a build stage; the budget has room. If a condition fails, do not try an alternative route; report it.
 2. **Compose the brief** (see below) and resolve the model: profile tier → `engine.yaml` → model string, overridden per task by `tier: judgment` in the plan.
-3. **Spawn** the agent as `subagent_type: concordia:<role>` with the brief and the model. For the build stage with multiple tracks, spawn one implementer per track in parallel, each with its own worktree and file set; never two implementers on one track.
+3. **Spawn** the agent as `subagent_type: concordia:<role>` with the brief and the model. For the build stage with multiple tracks, spawn one implementer per track in parallel, each with its own file set; never two implementers on one track. Claude Code gives each implementer a worktree of its own, branched from the item branch's last commit, so **commit the item branch before you spawn one**: what is not committed is not in its worktree. Brief an implementer with one track's tasks only, even when tracks run one after another: its worktree is bound to the track of the first file it writes.
+   **Merge each implementer's branch** into the item branch when it stops, before the next agent starts: the branch its report names, with `git merge --no-edit <branch>`. Resolve a conflict in `40-build.md` by keeping both entries; any other conflict is a plan defect to report, not to settle. `git worktree list` shows every builder's worktree and branch.
 4. **Validate the artifact** with `concordia artifact check <path>`. On failure, re-spawn the same agent once with the check's output as the first paragraph of the brief; on a second failure, escalate.
 5. **Append `stage.exited`** with the artifact hash and duration. If the profile defines a gate after this stage and its condition holds, build the packet; otherwise enter the next stage.
 
@@ -41,7 +42,7 @@ A brief is complete when the agent could do its job with no other source. It con
 3. The template to fill and the output path.
 4. The ids in play: ACs, INVs, Ds, Ts the agent must reference, and, on a rerun, the exact ids or findings to address and nothing else.
 5. The gate note from the last rejection, verbatim, under the heading *The owner said*.
-6. For builders: the branch, the worktree, the track's file set.
+6. For builders: the item branch, and the track and its file set. Claude Code assigns the worktree.
 7. What to do when blocked: stop and report; never improvise.
 
 Never paste your conversation, your reasoning or another agent's output into a brief. Context isolation is what makes verification and review independent; you are its guardian.
@@ -78,7 +79,7 @@ When `permission_mode` is `dontAsk`, you cannot push, merge or deploy. Append `a
 > **Write** nothing but code under `src/auth/**`, `tests/auth/**` and `40-build.md`.
 > **Address** AC-2 and AC-4 only. Do not touch other tests. Run `concordia cap run test` once before stopping.
 > **The owner said** (design gate): "store the token hash, not the token".
-> **Branch** `feature/FEAT-12`, worktree assigned by the engine.
+> **Branch** `feature/FEAT-12`; Claude Code starts you in a worktree of your own from its last commit. Report your branch and last commit when you stop.
 > **If blocked** (a seam you cannot reach, a plan step that cannot be done as written): stop and report in `40-build.md`.
 
 ## Anti-patterns

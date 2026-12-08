@@ -250,7 +250,7 @@ def inc_architect(run: DryRun, attempt: int) -> None:
     | e2e | none in v0.1 | — | — | e2e |
 
     ## Branching, commits, versioning
-    - Branch per item: `<kind>/<ID>`; tracks: `<kind>/<ID>/track-<n>`
+    - Branch per item: `<kind>/<ID>`; a builder's worktree is on a branch Claude Code names, merged into the item branch by the lead
     - Commit: `<type>(<ID>): <summary>` with `Task: T-n` in the body
     - Version rule: semver; `pyproject.toml` is the source; minor for a new command, patch for a fix
     - Changelog format: Keep a Changelog
@@ -446,9 +446,9 @@ def inc_planner(run: DryRun, attempt: int) -> None:
     | **owner override at gate** | |
 
     ## Tracks
-    | Track | File set (globs) | Tasks | Worktree branch |
-    | --- | --- | --- | --- |
-    | 1 | `src/**`, `tests/**`, `pyproject.toml`, `README.md` | T-1, T-2, T-3 | inception/INC-1/track-1 |
+    | Track | File set (globs) | Tasks |
+    | --- | --- | --- |
+    | 1 | `src/**`, `tests/**`, `pyproject.toml`, `README.md` | T-1, T-2, T-3 |
 
     ## Tasks
     | Id | Title | Satisfies | Files | Acceptance test | Tier | Track | Depends on | Size |
@@ -1540,9 +1540,9 @@ def disc_planner(run: DryRun, attempt: int) -> None:
     | **owner override at gate** | |
 
     ## Tracks
-    | Track | File set (globs) | Tasks | Worktree branch |
-    | --- | --- | --- | --- |
-    | 1 | `tests/**`, `Makefile` | T-1, T-2 | discovery/DISC-1/track-1 |
+    | Track | File set (globs) | Tasks |
+    | --- | --- | --- |
+    | 1 | `tests/**`, `Makefile` | T-1, T-2 |
 
     ## Tasks
     | Id | Title | Satisfies | Files | Acceptance test | Tier | Track | Depends on | Size |
