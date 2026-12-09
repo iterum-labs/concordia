@@ -1643,6 +1643,120 @@ class TestWorkflowHardening(RepoCase):
         self.assertIn('[ "$ENGINE_SHA" != "0000000000000000000000000000000000000000" ]', text)
 
 
+class TestCredentialJobs(RepoCase):
+    """A job that holds a credential able to push never runs project code (INC-1 security review F-22): a step can
+    rewrite the next one through GITHUB_PATH or GITHUB_ENV, so only a job boundary separates them. The headless lead
+    hands its commits over, and `concordia ci check-push` decides what a credentialed job may push."""
+
+    WORKFLOWS = [".github/workflows/ci.yml", ".github/workflows/concordia-gates.yml", ".github/workflows/concordia-resume.yml"]
+    MODEL_KEYS = {"ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"}
+    PROJECT_CODE = re.compile(r"\bclaude\s+-p\b|\bcap\s+run\b|\bcap\(\)")
+
+    def jobs(self, rel):
+        import yaml
+        doc = yaml.safe_load((ENGINE / "repo-template" / rel).read_text())
+        return doc, doc["jobs"]
+
+    def test_no_job_holds_a_push_credential_and_runs_project_code(self):
+        for rel in self.WORKFLOWS:
+            doc, jobs = self.jobs(rel)
+            for name, job in jobs.items():
+                perms = job.get("permissions", doc.get("permissions", {}))
+                text = json.dumps(job)
+                secrets = set(re.findall(r"secrets\.([A-Z_]+)", text)) - self.MODEL_KEYS
+                holds = bool(secrets) or "write" in json.dumps(perms) or "github.token" in text
+                runs = any(self.PROJECT_CODE.search(st.get("run", "")) for st in job["steps"])
+                self.assertFalse(holds and runs, f"{rel} job {name}: secrets {sorted(secrets)}, permissions {perms}")
+
+    def test_the_lead_job_reads_only_and_hands_its_commits_over(self):
+        doc, jobs = self.jobs(".github/workflows/concordia-resume.yml")
+        self.assertEqual(doc["permissions"], {"contents": "read"})
+        lead = jobs["lead"]
+        self.assertEqual(lead["permissions"], {"contents": "read"})
+        self.assertEqual(set(re.findall(r"secrets\.([A-Z_]+)", json.dumps(lead))), self.MODEL_KEYS)
+        self.assertNotIn("git push", json.dumps(lead))
+        self.assertTrue(any("git bundle create" in st.get("run", "") for st in lead["steps"]))
+        push = jobs["push"]
+        self.assertEqual(push["needs"], "lead")
+        check = next(st for st in push["steps"] if st.get("id") == "push")["run"]
+        # the check runs before the push, and the push sends the checked ref, nothing else
+        self.assertLess(check.index("concordia ci check-push"), check.index(" push origin"))
+        self.assertIn('push origin "refs/concordia/lead:refs/heads/$BRANCH"', check)
+        self.assertNotIn("checkout", check)
+        self.assertEqual(jobs["deploy"]["permissions"], {"contents": "read"})
+        self.assertEqual(jobs["execute"]["needs"], "push")
+        self.assertEqual(jobs["record"]["needs"], ["execute", "deploy"])
+
+    # concordia ci check-push
+    def head(self, message="lead"):
+        run(["git", "add", "-A"], self.root); run(["git", "commit", "-qm", message, "--allow-empty"], self.root)
+        return run(["git", "rev-parse", "HEAD"], self.root).stdout.strip()
+
+    def started(self):
+        ce.cmd_start(self.repo, "feature", "FEAT-1", "Passwordless sign-in with magic links", "M")
+        return self.head("start")
+
+    def test_check_push_accepts_code_and_appended_agent_events(self):
+        base = self.started()
+        (self.root / "src").mkdir(); (self.root / "src" / "app.py").write_text("print('hi')\n")
+        ce.ledger_append(self.repo, "FEAT-1", "note", {"text": "built"})
+        res = ce.push_check(self.repo, "FEAT-1", base, self.head())
+        self.assertEqual(res["problems"], [], res)
+        self.assertEqual(res["commits"], 1)
+        self.assertIn("src/app.py", res["paths"])
+
+    def test_check_push_reports_the_pending_gate_from_the_pushed_ledger(self):
+        base = self.started()
+        packet = self.repo.item_dir("FEAT-1") / "ESCALATION.md"
+        packet.write_text("# FEAT-1 · Escalation\n")
+        ce.ledger_append(self.repo, "FEAT-1", "escalation.raised", {"reason": "engine"})
+        res = ce.push_check(self.repo, "FEAT-1", base, self.head())
+        self.assertEqual((res["problems"], res["pending_gate"]), ([], "escalation"))
+
+    def test_check_push_refuses_what_no_headless_run_may_push(self):
+        base = self.started()
+        ledger = self.repo.item_dir("FEAT-1") / "ledger.jsonl"
+        cases = {
+            "protected": lambda: (self.root / ".github/workflows/ci.yml").write_text("name: owned\n"),
+            "approvers": lambda: (self.root / "docs/concordia/baseline/approvers").write_text("intruder\n"),
+            "rewritten": lambda: ledger.write_text(ledger.read_text().replace('"FEAT-1"', '"FEAT-2"', 1)),
+            "decided": lambda: ce.ledger_append(self.repo, "FEAT-1", "gate.decided",
+                                                {"gate": "frame", "decision": "approve", "packet_hash": "x"},
+                                                actor="owner", privileged=True),
+            "unchained": lambda: ledger.write_text(ledger.read_text() + json.dumps({"seq": 99, "event": "note", "prev": "x",
+                                                                                    "hash": "y", "data": {}}) + "\n"),
+            "other item": lambda: (self.repo.docs / "work/FEAT-9").mkdir(parents=True) or
+                                  (self.repo.docs / "work/FEAT-9/ledger.jsonl").write_text("{}\n"),
+        }
+        for name, change in cases.items():
+            with self.subTest(name):
+                run(["git", "checkout", "-q", "--detach", base], self.root)
+                change()
+                res = ce.push_check(self.repo, "FEAT-1", base, self.head(name))
+                self.assertTrue(res["problems"], (name, res))
+                self.assertIsNone(res["pending_gate"])
+                run(["git", "reset", "-q", "--hard", base], self.root)
+
+    def test_check_push_refuses_a_head_that_does_not_fast_forward(self):
+        base = self.started()
+        run(["git", "checkout", "-q", "--detach", "HEAD~1"], self.root)
+        other = self.head("elsewhere")
+        res = ce.push_check(self.repo, "FEAT-1", base, other)
+        self.assertTrue(any("fast-forward" in p for p in res["problems"]), res)
+
+    def test_check_push_cli_fails_with_the_reasons(self):
+        base = self.started()
+        (self.root / ".claude/agents").mkdir(parents=True, exist_ok=True)
+        (self.root / ".claude/agents/x.md").write_text("x\n")
+        head = self.head()
+        cp = run([str(ENGINE / "bin/concordia"), "ci", "check-push", "FEAT-1", "--base", base, "--head", head], self.root, check=False)
+        self.assertEqual(cp.returncode, 1, cp.stderr)
+        self.assertIn("::error::.claude/agents/x.md: a protected path", cp.stderr)
+        self.assertEqual(json.loads(cp.stdout)["problems"], [".claude/agents/x.md: a protected path, which no agent writes"])
+        with self.assertRaises(ce.UserError):
+            ce.push_check(self.repo, "feat-1; rm", base, head)
+
+
 class TestWorktrees(RepoCase):
     """Builders work in worktrees of their own (v0.1.10). A path is read in the checkout that holds it, so a worktree's
     files keep their protections and a track's builder stays in its track; capabilities run in the caller's checkout."""

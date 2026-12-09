@@ -1,16 +1,23 @@
-# Headless resume. Runs the lead in dontAsk mode on the item branch; the lead cannot push, merge or deploy,
-# it appends action.requested events. The executor job then performs those actions with credentials only
-# this workflow holds, under branch protection and environment protection, and appends action.executed.
-# No checkout keeps credentials: each push passes the token for that one command, so the lead and the project's
-# own scripts never hold it. Engine-owned: concordia upgrade rewrites this file unless you have changed it.
+# Headless resume. No job that holds a credential able to push runs project code: a step boundary is not a
+# credential boundary (a step can rewrite the next one through GITHUB_PATH or GITHUB_ENV, or leave a process behind
+# that reads it), a job boundary is, because each job gets a fresh runner.
+#   lead     runs the lead in dontAsk mode on the item branch. Its agents run the project's code, so it holds no push
+#            credential: read-only contents and the model key. It hands its commits over as a git bundle.
+#   push     checks those commits with `concordia ci check-push` (they fast-forward the branch, touch no protected
+#            path, only append to the ledger, and add no gate decision or executed action), pushes them and posts
+#            the pending packet. git, gh and the pinned engine only; nothing from the lead's commits is checked out.
+#   execute  performs the git and GitHub actions the lead requested, under the gates. git, gh and the engine only.
+#   deploy   runs the deploy capabilities with the deployment environment's secrets and no push credential.
+#   record   writes what deploy did to the ledger, then archives the branch last.
+# No checkout keeps credentials: each push passes the token for that one command.
+# Engine-owned: concordia upgrade rewrites this file unless you have changed it.
 name: concordia-resume
 on:
   workflow_dispatch:
     inputs:
       item: { description: "Work item id, e.g. FEAT-12", required: true, type: string }
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
 concurrency:
   group: concordia-item-${{ inputs.item }}
   cancel-in-progress: false
@@ -20,8 +27,11 @@ env:
   BRANCH: ${{ github.ref_name }}
 jobs:
   lead:
+    # Runs project code. No push credential; the model key is readable by code an agent writes (accepted, design).
     runs-on: ubuntu-latest
     timeout-minutes: 120
+    permissions:
+      contents: read
     env:
       CONCORDIA_CI: "1"
     steps:
@@ -45,48 +55,46 @@ jobs:
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
         run: |
           set -euo pipefail
+          git config user.name "concordia-lead"; git config user.email "concordia-lead@users.noreply.github.com"
           # --plugin-dir loads the engine as a plugin for this run; verify the flag on your Claude Code version.
           claude -p "/concordia:resume $ITEM" \
             --agent concordia:lead \
             --plugin-dir .concordia-engine \
             --permission-mode dontAsk \
-            --output-format json > lead-result.json || true
-          python3 - <<'PY'
-          import json, os, subprocess
-          r = json.load(open("lead-result.json"))
+            --output-format json > "$RUNNER_TEMP/lead-result.json" || true
+          python3 - "$RUNNER_TEMP/lead-result.json" <<'PY'
+          import json, os, subprocess, sys
+          r = json.load(open(sys.argv[1]))
           data = {"stage": None, "agent": "lead", "model": r.get("model"), "tokens": {"input": r.get("usage", {}).get("input_tokens", 0),
                   "output": r.get("usage", {}).get("output_tokens", 0), "cache_read": r.get("usage", {}).get("cache_read_input_tokens", 0),
                   "cache_write": r.get("usage", {}).get("cache_creation_input_tokens", 0)}, "wall_s": int(r.get("duration_ms", 0) / 1000),
                   "surface": "github", "usd_reported": r.get("total_cost_usd")}
           subprocess.run(["concordia", "ledger", "append", os.environ["ITEM"], "stage.cost", "--data", json.dumps(data), "--actor", "ci"], check=False)
           PY
-      - name: Commit ledger and artifacts
-        env:
-          PUSH_TOKEN: ${{ secrets.CONCORDIA_GATES_TOKEN || secrets.GITHUB_TOKEN }}
+      - name: Bundle the lead's commits for the push job
         run: |
           set -euo pipefail
-          git config user.name "concordia-lead"; git config user.email "concordia-lead@users.noreply.github.com"
           git add -A docs/concordia
-          git diff --cached --quiet || git commit -m "chore($ITEM): headless run"
-          AUTH=$(printf 'x-access-token:%s' "$PUSH_TOKEN" | base64 -w0); echo "::add-mask::$AUTH"
-          git -c "http.$GITHUB_SERVER_URL/.extraheader=AUTHORIZATION: basic $AUTH" push origin "HEAD:$BRANCH"
-      - name: Post pending packet as PR comment
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          STATE=$(concordia ledger derive "$ITEM")
-          GATE=$(echo "$STATE" | python3 -c "import json,sys;s=json.load(sys.stdin);print((s.get('pending_gate') or {}).get('gate',''))")
-          if [ -n "$GATE" ]; then
-            PR=$(gh pr list --head "$BRANCH" --json number -q '.[0].number')
-            gh pr comment "$PR" --body-file "docs/concordia/work/$ITEM/gates/GATE-$GATE.md"
-            gh pr edit "$PR" --add-label "gate:$GATE" || true
+          git diff --cached --quiet || git commit -q -m "chore($ITEM): headless run"
+          mkdir -p "$RUNNER_TEMP/lead"
+          if [ "$(git rev-parse HEAD)" != "$GITHUB_SHA" ]; then
+            git bundle create "$RUNNER_TEMP/lead/lead.bundle" HEAD "^$GITHUB_SHA"
           fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9   # v7.0.2
+        with:
+          name: lead-commits
+          path: ${{ runner.temp }}/lead/
+          if-no-files-found: ignore
+          retention-days: 1
 
-  execute:
+  push:
+    # Holds the push credential and runs no project code.
     needs: lead
     runs-on: ubuntu-latest
-    environment: ${{ contains(needs.lead.result, 'success') && 'staging' || '' }}
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: write
     env:
       CONCORDIA_CI: "1"
     steps:
@@ -103,19 +111,86 @@ jobs:
         uses: ./.github/actions/concordia-engine
         with:
           engine-repo: ${{ vars.CONCORDIA_ENGINE_REPO }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333   # v8.0.2
+        continue-on-error: true   # no artifact when the lead made no commit
+        with:
+          name: lead-commits
+          path: ${{ runner.temp }}/lead
+      - name: Check and push the lead's commits
+        id: push
+        env:
+          PUSH_TOKEN: ${{ secrets.CONCORDIA_GATES_TOKEN || secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          BUNDLE="$RUNNER_TEMP/lead/lead.bundle"
+          if [ -f "$BUNDLE" ]; then
+            git bundle verify -q "$BUNDLE"
+            git fetch -q "$BUNDLE" "HEAD:refs/concordia/lead"
+          else
+            git update-ref refs/concordia/lead HEAD
+          fi
+          # Fails, with the reasons, unless the commits are ones a headless run may push (see the header).
+          concordia ci check-push "$ITEM" --base HEAD --head refs/concordia/lead > "$RUNNER_TEMP/check.json"
+          if [ "$(git rev-parse refs/concordia/lead)" != "$(git rev-parse HEAD)" ]; then
+            AUTH=$(printf 'x-access-token:%s' "$PUSH_TOKEN" | base64 -w0); echo "::add-mask::$AUTH"
+            git -c "http.$GITHUB_SERVER_URL/.extraheader=AUTHORIZATION: basic $AUTH" push origin "refs/concordia/lead:refs/heads/$BRANCH"
+          fi
+          echo "gate=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["pending_gate"] or "")' "$RUNNER_TEMP/check.json")" >> "$GITHUB_OUTPUT"
+      - name: Post the pending packet as a PR comment
+        if: steps.push.outputs.gate != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GATE: ${{ steps.push.outputs.gate }}
+        run: |
+          set -euo pipefail
+          [[ "$GATE" =~ ^[a-z]+$ ]] || { echo "::error::Not a gate name: $GATE"; exit 1; }
+          if [ "$GATE" = escalation ]; then PACKET=ESCALATION.md; else PACKET="gates/GATE-$GATE.md"; fi
+          git show "refs/concordia/lead:docs/concordia/work/$ITEM/$PACKET" > "$RUNNER_TEMP/packet.md"
+          PR=$(gh pr list --head "$BRANCH" --json number -q '.[0].number')
+          [ -n "$PR" ] || { echo "::warning::No pull request for $BRANCH; the packet is on the branch."; exit 0; }
+          gh pr comment "$PR" --body-file "$RUNNER_TEMP/packet.md"
+          gh pr edit "$PR" --add-label "gate:$GATE" || true
+
+  execute:
+    # Holds the push credential and runs no project code: git, gh and the engine on the item branch.
+    needs: push
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      CONCORDIA_CI: "1"
+    outputs:
+      deploy: ${{ steps.run.outputs.deploy }}
+      archive: ${{ steps.run.outputs.archive }}
+    steps:
+      - name: Check the item and the branch
+        run: |
+          set -euo pipefail
+          [[ "$ITEM" =~ ^[A-Z]+-[0-9]+$ ]] || { echo "::error::Not a Concordia item id: $ITEM"; exit 1; }
+          [[ "$BRANCH" =~ ^[a-z]+/[A-Z]+-[0-9]+$ ]] || { echo "::error::Not a Concordia item branch: $BRANCH"; exit 1; }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install the pinned engine
+        uses: ./.github/actions/concordia-engine
+        with:
+          engine-repo: ${{ vars.CONCORDIA_ENGINE_REPO }}
       - name: Execute requested actions under the gates
+        id: run
         env:
           TOKEN: ${{ secrets.CONCORDIA_GATES_TOKEN || secrets.GITHUB_TOKEN }}
           RUN_ID: ${{ github.run_id }}
         run: |
           set -euo pipefail
           AUTH=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0); echo "::add-mask::$AUTH"
-          # git and gh get the token per command; the project's own capabilities run without it.
+          # git and gh get the token per command. Deploy capabilities run in the deploy job, never here.
           g() { git -c "http.$GITHUB_SERVER_URL/.extraheader=AUTHORIZATION: basic $AUTH" "$@"; }
           gh() { GH_TOKEN="$TOKEN" command gh "$@"; }
-          cap() { env -u TOKEN -u AUTH concordia cap run "$@"; }
-          g pull --ff-only origin "$BRANCH"
-          python3 - "$ITEM" <<'PY' > actions.txt
+          g pull -q --ff-only origin "$BRANCH"
+          python3 - "$ITEM" <<'PY' > "$RUNNER_TEMP/actions.txt"
           import json, subprocess, sys
           item = sys.argv[1]
           st = json.loads(subprocess.check_output(["concordia", "ledger", "derive", item]))
@@ -133,27 +208,124 @@ jobs:
                     "archive-branch": a.get("on_complete", False)}.get(act, False)
               print(f"{act} {'run' if ok else 'blocked'} {a.get('value', '')}".rstrip())
           PY
-          cat actions.txt
-          ARCHIVE=""
+          cat "$RUNNER_TEMP/actions.txt"
+          DEPLOY=""; ARCHIVE=""
           while read -r ACT VERDICT VALUE; do
             [ "$VERDICT" = "run" ] || { concordia ledger append "$ITEM" note --data "{\"action\":\"$ACT\",\"result\":\"blocked: gate not approved\"}" --actor ci; continue; }
             case "$ACT" in
               push)           g push origin "HEAD:$BRANCH"; RESULT=ok ;;
               open-pr)        gh pr create --draft --title "$ITEM" --body "Concordia item $ITEM; gate packets are posted as comments." --head "$BRANCH" || true; RESULT=ok ;;
               merge)          PR=$(gh pr list --head "$BRANCH" --json number -q '.[0].number'); gh pr ready "$PR"; gh pr merge "$PR" --squash --auto; RESULT=ok ;;
-              deploy-staging) cap deploy-staging; RESULT=ok ;;
-              deploy-prod)    cap deploy-prod; RESULT=ok ;;
-              rollback)       cap rollback; RESULT=ok ;;
               tag)            [[ "$VALUE" =~ ^v[0-9A-Za-z.+-]+$ ]] || { echo "::error::Not a release tag: $VALUE"; exit 1; }
                               g fetch -q origin "$(gh repo view --json defaultBranchRef -q .defaultBranchRef.name)"; git tag "$VALUE" FETCH_HEAD; g push origin "refs/tags/$VALUE"; RESULT=ok ;;
               close-pr)       PR=$(gh pr list --head "$BRANCH" --json number -q '.[0].number'); [ -z "$PR" ] || gh pr close "$PR" --comment "Closed by concordia complete: $ITEM is done and its code is not merged."; RESULT=ok ;;
-              archive-branch) ARCHIVE=1; RESULT=ok ;;   # after the ledger commit below, so the archive holds the full record
+              deploy-staging|deploy-prod|rollback) DEPLOY="$DEPLOY $ACT"; continue ;;   # the deploy job runs these
+              archive-branch) ARCHIVE=1; continue ;;   # the record job, last, so the archive holds the full record
               *)              RESULT="unknown action" ;;
             esac
             concordia ledger append "$ITEM" action.executed --data "{\"action\":\"$ACT\",\"result\":\"$RESULT\",\"run_id\":\"$RUN_ID\"}" --actor ci --privileged
-          done < actions.txt
+          done < "$RUNNER_TEMP/actions.txt"
           git add -A docs/concordia
-          git diff --cached --quiet || { git config user.name "concordia-executor"; git config user.email "concordia-executor@users.noreply.github.com"; git commit -m "chore($ITEM): actions executed (run $RUN_ID)"; g push origin "HEAD:$BRANCH"; }
+          git diff --cached --quiet || { git config user.name "concordia-executor"; git config user.email "concordia-executor@users.noreply.github.com"; git commit -q -m "chore($ITEM): actions executed (run $RUN_ID)"; g push origin "HEAD:$BRANCH"; }
+          echo "deploy=${DEPLOY# }" >> "$GITHUB_OUTPUT"
+          echo "archive=$ARCHIVE" >> "$GITHUB_OUTPUT"
+
+  deploy:
+    # Runs project code with the deployment environment's secrets. No push credential.
+    needs: execute
+    if: needs.execute.outputs.deploy != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment: ${{ contains(needs.execute.outputs.deploy, 'deploy-prod') && 'production' || 'staging' }}
+    permissions:
+      contents: read
+    env:
+      CONCORDIA_CI: "1"
+      DEPLOY: ${{ needs.execute.outputs.deploy }}
+    outputs:
+      results: ${{ steps.deploy.outputs.results }}
+    steps:
+      - name: Check the item and the branch
+        run: |
+          set -euo pipefail
+          [[ "$ITEM" =~ ^[A-Z]+-[0-9]+$ ]] || { echo "::error::Not a Concordia item id: $ITEM"; exit 1; }
+          [[ "$BRANCH" =~ ^[a-z]+/[A-Z]+-[0-9]+$ ]] || { echo "::error::Not a Concordia item branch: $BRANCH"; exit 1; }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
+        with:
+          ref: ${{ github.ref }}   # the branch as execute left it
+          persist-credentials: false
+      - name: Install the pinned engine
+        uses: ./.github/actions/concordia-engine
+        with:
+          engine-repo: ${{ vars.CONCORDIA_ENGINE_REPO }}
+      - name: Run the deploy capabilities
+        id: deploy
+        run: |
+          set -uo pipefail
+          RESULTS=""
+          for ACT in $DEPLOY; do
+            case "$ACT" in deploy-staging|deploy-prod|rollback) ;; *) echo "::error::Not a deploy action: $ACT"; exit 1 ;; esac
+            if concordia cap run "$ACT"; then RESULTS="$RESULTS $ACT=ok"; else RESULTS="$RESULTS $ACT=failed"; fi
+          done
+          echo "results=${RESULTS# }" >> "$GITHUB_OUTPUT"
+
+  record:
+    # Holds the push credential and runs no project code. Reads deploy's results as data, and only its own words.
+    needs: [execute, deploy]
+    if: always() && needs.execute.result == 'success' && (needs.execute.outputs.deploy != '' || needs.execute.outputs.archive != '')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      CONCORDIA_CI: "1"
+      DEPLOY: ${{ needs.execute.outputs.deploy }}
+      RESULTS: ${{ needs.deploy.outputs.results }}
+      DEPLOY_JOB: ${{ needs.deploy.result }}
+      ARCHIVE: ${{ needs.execute.outputs.archive }}
+    steps:
+      - name: Check the item and the branch
+        run: |
+          set -euo pipefail
+          [[ "$ITEM" =~ ^[A-Z]+-[0-9]+$ ]] || { echo "::error::Not a Concordia item id: $ITEM"; exit 1; }
+          [[ "$BRANCH" =~ ^[a-z]+/[A-Z]+-[0-9]+$ ]] || { echo "::error::Not a Concordia item branch: $BRANCH"; exit 1; }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install the pinned engine
+        uses: ./.github/actions/concordia-engine
+        with:
+          engine-repo: ${{ vars.CONCORDIA_ENGINE_REPO }}
+      - name: Record the deploy results and archive the branch
+        env:
+          TOKEN: ${{ secrets.CONCORDIA_GATES_TOKEN || secrets.GITHUB_TOKEN }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          AUTH=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0); echo "::add-mask::$AUTH"
+          g() { git -c "http.$GITHUB_SERVER_URL/.extraheader=AUTHORIZATION: basic $AUTH" "$@"; }
+          g pull -q --ff-only origin "$BRANCH"
+          FAILED=""
+          for ACT in $DEPLOY; do
+            case "$ACT" in deploy-staging|deploy-prod|rollback) ;; *) echo "::error::Not a deploy action: $ACT"; exit 1 ;; esac
+            RESULT="failed: deploy job $DEPLOY_JOB"
+            for R in $RESULTS; do
+              case "$R" in "$ACT=ok") RESULT=ok ;; "$ACT=failed") RESULT=failed ;; esac
+            done
+            if [ "$RESULT" = ok ]; then
+              concordia ledger append "$ITEM" action.executed --data "{\"action\":\"$ACT\",\"result\":\"ok\",\"run_id\":\"$RUN_ID\"}" --actor ci --privileged
+            else   # stays pending, as a failed action always has
+              concordia ledger append "$ITEM" note --data "{\"action\":\"$ACT\",\"result\":\"$RESULT\",\"run_id\":\"$RUN_ID\"}" --actor ci
+              FAILED=1
+            fi
+          done
+          if [ -n "$ARCHIVE" ] && [ -z "$FAILED" ]; then
+            concordia ledger append "$ITEM" action.executed --data "{\"action\":\"archive-branch\",\"result\":\"ok\",\"run_id\":\"$RUN_ID\"}" --actor ci --privileged
+          fi
+          git add -A docs/concordia
+          git diff --cached --quiet || { git config user.name "concordia-executor"; git config user.email "concordia-executor@users.noreply.github.com"; git commit -q -m "chore($ITEM): deploy results (run $RUN_ID)"; g push origin "HEAD:$BRANCH"; }
+          if [ -n "$FAILED" ]; then echo "::error::A deploy action failed; it stays pending."; exit 1; fi
           if [ -n "$ARCHIVE" ]; then
             g push origin "HEAD:refs/tags/archive/$ITEM"
             g push origin --delete "$BRANCH"
