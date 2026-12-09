@@ -35,7 +35,7 @@ except ImportError:  # pragma: no cover
     sys.stderr.write("concordia: PyYAML is required (pip install pyyaml)\n")
     sys.exit(1)
 
-ENGINE_VERSION = "0.1.10"
+ENGINE_VERSION = "0.1.11"
 STAGES = ["frame", "design", "plan", "build", "verify", "review", "release", "learn"]
 KINDS = ["feature", "bugfix", "refactor", "spike", "hotfix", "chore", "inception", "discovery"]
 PREFIX = {"feature": "FEAT", "bugfix": "BUG", "refactor": "REF", "spike": "SPK", "hotfix": "HOT",
@@ -525,8 +525,12 @@ def ledger_read(repo: Repo, item: str) -> list[dict]:
 
 def ledger_verify(repo: Repo, item: str) -> list[str]:
     """Hash-chain check; returns problems."""
+    return chain_problems(ledger_read(repo, item))
+
+
+def chain_problems(events: list[dict]) -> list[str]:
     prev, problems = "", []
-    for ev in ledger_read(repo, item):
+    for ev in events:
         if ev.get("prev") != prev:
             problems.append(f"seq {ev.get('seq')}: chain broken")
         body = {k: v for k, v in ev.items() if k != "hash"}
@@ -534,6 +538,58 @@ def ledger_verify(repo: Repo, item: str) -> list[str]:
             problems.append(f"seq {ev.get('seq')}: hash mismatch")
         prev = ev.get("hash", "")
     return problems
+
+
+ITEM_ID = re.compile(r"[A-Z]+-[0-9]+")
+
+
+def push_check(repo: Repo, item: str, base: str, head: str) -> dict:
+    """Check the headless lead's commits before a job that holds a push credential pushes them (design: *Credentials
+    stay out of jobs that run project code*). The lead's job runs project code, so whatever it hands over is untrusted:
+    `head` must fast-forward `base`, touch no protected path except this item's ledger and state, and extend the
+    ledger only by appending well-chained events that no agent may write. Reads `head` through git only; nothing from
+    it is checked out or run. `base` is the commit the workflow was dispatched on, whose protected paths apply."""
+    if not ITEM_ID.fullmatch(item or ""):
+        raise UserError(f"not a Concordia item id: {item!r}")
+    for ref in (base, head):
+        if sh(["git", "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"], cwd=repo.root).returncode != 0:
+            raise UserError(f"no such commit: {ref}")
+    problems: list[str] = []
+    if sh(["git", "merge-base", "--is-ancestor", base, head], cwd=repo.root).returncode != 0:
+        problems.append(f"{head} does not fast-forward {base}")
+    commits = int(git(repo.root, "rev-list", "--count", f"{base}..{head}") or 0)
+    cp = sh(["git", "diff", "--name-only", "--no-renames", "-z", base, head], cwd=repo.root)
+    paths = [p for p in cp.stdout.split("\0") if p]
+    item_rel = repo.item_dir(item).relative_to(repo.root).as_posix()
+    ledger_rel, own = f"{item_rel}/ledger.jsonl", {f"{item_rel}/ledger.jsonl", f"{item_rel}/state.json"}
+    for rel in paths:
+        if rel not in own and match_any(rel, repo.protected_paths):
+            problems.append(f"{rel}: a protected path, which no agent writes")
+
+    def show(ref: str) -> str:
+        cp = sh(["git", "show", f"{ref}:{ledger_rel}"], cwd=repo.root)
+        return cp.stdout if cp.returncode == 0 else ""
+
+    old, new = show(base), show(head)
+    events: list[dict] = []
+    if not new.startswith(old):
+        problems.append(f"{ledger_rel}: earlier lines were changed; the ledger is append-only")
+    else:
+        for n, line in enumerate(new.splitlines(), 1):
+            if not line.strip():
+                continue
+            try:
+                ev = json.loads(line)
+            except json.JSONDecodeError as e:
+                problems.append(f"{ledger_rel}:{n}: corrupt ledger line ({e})")
+                continue
+            events.append(ev)
+            if n > len(old.splitlines()) and ev.get("event") in PRIVILEGED_EVENTS:
+                problems.append(f"{ledger_rel}:{n}: {ev.get('event')} is written by the owner or by CI, never by a headless run")
+        problems += [f"{ledger_rel}: {p}" for p in chain_problems(events)]
+    pending = (derive(repo, item, events).get("pending_gate") or {}).get("gate") if events and not problems else None
+    return {"item": item, "base": base, "head": head, "commits": commits, "paths": paths, "pending_gate": pending,
+            "problems": problems}
 
 
 def ledger_append(repo: Repo, item: str, event: str, data: dict | None = None, actor: str = "agent",
@@ -584,14 +640,14 @@ def budget_tokens(t: dict[str, int] | None) -> int:
     return sum(t[k] for k in BUDGET_TOKEN_KINDS) if t else 0
 
 
-def derive(repo: Repo, item: str) -> dict:
-    """Replay the ledger into the current state. Never read state.json to decide anything."""
+def derive(repo: Repo, item: str, events: list[dict] | None = None) -> dict:
+    """Replay the ledger (or the given events) into the current state. Never read state.json to decide anything."""
     st: dict[str, Any] = {"item": item, "kind": None, "size": None, "stage": None, "stage_status": None, "loop_target": None,
                           "attempt": {}, "gates": {}, "pending_gate": None, "loops": {}, "pending_actions": [],
                           "escalation": None, "completed": False,
                           "cost": {"tokens": 0, "budget_tokens": 0, "unmetered": 0, "by_stage": {}, "budget_by_stage": {}},
                           "last_event": None, "engine_version": None}
-    for ev in ledger_read(repo, item):
+    for ev in ledger_read(repo, item) if events is None else events:
         d, e = ev.get("data", {}), ev["event"]
         st["last_event"] = e
         if e == "item.created":
@@ -3345,6 +3401,9 @@ def main(argv: list[str] | None = None) -> int:
     s = sub.add_parser("cost"); s.add_argument("item", nargs="?")
     s = sub.add_parser("hook"); s.add_argument("name", choices=["gate-guard", "budget-guard", "git-guard", "path-guard", "artifact-guard", "test-guard", "task-guard", "cost-meter"])
     s = sub.add_parser("upgrade"); s.add_argument("--dry-run", action="store_true")
+    s = sub.add_parser("ci", help="checks the engine's workflows run between jobs")
+    s.add_argument("action", choices=["check-push"]); s.add_argument("item")
+    s.add_argument("--base", required=True); s.add_argument("--head", required=True)
     s = sub.add_parser("version")
 
     a = ap.parse_args(argv)
@@ -3485,6 +3544,12 @@ def main(argv: list[str] | None = None) -> int:
             _print(m) if a.json else print(matrix_markdown(m)); return 0
         if a.cmd == "cost":
             _print(cost_summary(repo, a.item or repo.current)); return 0
+        if a.cmd == "ci":
+            res = push_check(repo, a.item, a.base, a.head)
+            _print(res)
+            for p in res["problems"]:
+                print(f"::error::{p}", file=sys.stderr)
+            return 1 if res["problems"] else 0
         if a.cmd == "upgrade":
             diff = cmd_upgrade(repo, a.dry_run)
             _print(diff)

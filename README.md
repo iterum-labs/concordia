@@ -127,7 +127,7 @@ gate decision, and in a terminal session every push and merge is a prompt you co
 
 ## Install and first run
 
-Concordia is pre-release. Its 105 tests pass, including scripted end-to-end runs of inception and discovery in which
+Concordia is pre-release. Its 112 tests pass, including scripted end-to-end runs of inception and discovery in which
 the real engine drives stub agents. The first run with live agents, an inception on v0.1.3, stopped at its first
 stage; v0.1.4 to v0.1.9 fix what it found (see [Host behaviour found in the first live run](#host-behaviour-found-in-the-first-live-run)).
 Treat the steps below as a trial.
@@ -177,6 +177,7 @@ The slash commands, the hooks and the agents all work through this CLI.
 | `concordia trace matrix <ID>` | Acceptance criteria to design, tasks, tests, verification and findings, with gaps |
 | `concordia cost [<ID>]` | Tokens by stage, loop and tier, priced from a dated table |
 | `concordia cap run <name>` | Run a capability from `capabilities.yaml`; CI-only capabilities are refused outside CI |
+| `concordia ci check-push <ID> --base <ref> --head <ref>` | In the resume workflow's push job: accept the headless lead's commits only if they fast-forward the branch, touch no protected path except the item's ledger and state, and only append agent events to the ledger |
 | `concordia upgrade [--dry-run]` | Move the project to the installed engine version: rewrite the lock and the engine-owned workflows and action you have not changed, and add the engine's settings `.claude/settings.json` lacks |
 
 ## The hooks
@@ -252,6 +253,11 @@ These differed from what the engine assumed, and v0.1.4 to v0.1.9 adapt to them.
   the implementer had nowhere to work. Since v0.1.10 a path is read in the checkout that holds it, a builder's
   worktree is bound to one track by the first file it writes, `init` and `upgrade` set `worktree.baseRef: "head"`,
   and capabilities and test guards run in the caller's worktree. The lead merges each implementer's branch.
+- **A step boundary is not a credential boundary.** The trial's security review found that the headless lead's
+  agents ran project code in the same job that later pushed with the gates token. Such code could put a `git`
+  wrapper on the next step's path, or read the token from `/proc`. Since v0.1.11 no job that holds a credential
+  able to push runs project code. The lead's job reads only and hands its commits over as a bundle. A separate
+  job pushes them only after `concordia ci check-push` accepts them, and deploys run in a job of their own.
 - **Internal forks stop like subagents.** Claude Code's away summary fires `SubagentStop` with no agent type and no
   transcript on disk. `cost-meter` recorded it as unmetered, and `budget-guard` then crashed on that record and
   refused every agent. Since v0.1.6 `cost-meter` skips such forks, and every reader treats `unknown` as unmetered.
@@ -317,7 +323,7 @@ docs/design.md               the design: the authority on names, stages, gates a
 ## Tests
 
 ```bash
-python3 -m unittest discover -s tests -v              # 105 tests, about 30 s
+python3 -m unittest discover -s tests -v              # 112 tests, about 30 s
 python3 tests/dryrun.py inception -v                  # one dry run, step by step
 python3 tests/dryrun.py discovery --keep /tmp/disc    # keep the finished repository to inspect
 ```
